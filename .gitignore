@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+
+# local old copy (history is in git now)
+backup_v1/
+
+# data and files the viewer writes next to the data
+*.h5
+*.tracks.json
+*.tracks.csv
+*.kymo.csv
+*.notes.txt
+*.tif
+*.tiff
