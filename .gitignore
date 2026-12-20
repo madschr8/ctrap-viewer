@@ -6,8 +6,6 @@ __pycache__/
 # macOS
 .DS_Store
 
-# local old copy (history is in git now)
-backup_v1/
 
 # data and files the viewer writes next to the data
 *.h5
