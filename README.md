@@ -15,7 +15,7 @@ To update later: `git pull` in the same folder.
 
 ## Start
 
-    python ctrap_viewer.py "path/to/file.h5"
+    python src/ctrap_viewer.py "path/to/file.h5"
 
 or double-click `Kymograph Viewer.command` (the one launcher) and use *Open file…* (⌘O). You can also drop a file onto
 the window. The last opened file is reopened at start.
@@ -57,7 +57,7 @@ the window. The last opened file is reopened at start.
     photon counts and the display settings (a kymograph with tracks reopens with those settings).
     Background per track: local bands next to the event, a *marked region* (one rectangle per
     kymograph over an empty part, its mean used for all lines), or none.
-    `track_analysis_example.ipynb` redraws the kymograph and recomputes intensity, background,
+    `notebooks/track_analysis_example.ipynb` redraws the kymograph and recomputes intensity, background,
     dwell time and MSD from these two CSV files only.
 * **Confocal scan**: scan image per frame (or sum of frames), the same contrast controls, and
   the intensity profile along x summed over the rows that are visible. Zoom onto the DNA to get
@@ -112,18 +112,31 @@ marker); all of them are listed.
 
 ## Files
 
-| File | |
+    ctrap-viewer/
+    ├── Kymograph Viewer.command    double-click to start (macOS)
+    ├── README.md
+    ├── requirements.txt
+    ├── notebooks/
+    │   └── track_analysis_example.ipynb   recompute track intensity/MSD from the CSV files
+    └── src/                        the viewer's code
+
+| `src/` | |
 |---|---|
+| **Main window** | |
 | `ctrap_viewer.py` | Main window (start here) |
 | `file_browser.py` | Left panel: simplified contents of one file |
-| `channels_panel.py` | Channels vs time tab |
-| `kymo_io.py` | Reading items, channels, kymographs, scans, FD data and calibration from .h5 |
 | `overview.py`, `thumbnails.py` | Overview grid; thumbnail rendering and cache |
-| `kymo_panel.py`, `scan_panel.py`, `fd_panel.py` | The three viewer tabs |
-| `widgets.py` | Shared contrast/processing controls and ⓘ help buttons |
+| **Tabs** | |
+| `kymo_panel.py`, `scan_panel.py`, `fd_panel.py` | Kymograph, confocal scan and FD curve tabs |
+| `channels_panel.py` | Channels vs time tab |
+| `widgets.py` | Shared contrast/processing controls, ⓘ help and Copy figure buttons |
+| `help_text.py` | ⓘ explanations |
+| **Reading data** | |
+| `kymo_io.py` | Reading items, channels, kymographs, scans, FD data and calibration from .h5 |
 | `fd_models.py` | eWLC (Odijk) model and fit |
-| `notes.py` | Notes per file, stored as `<name>.notes.txt` next to the .h5 |
-| `organize.py` | Sorts a day folder into one folder per tether (`DNA <n>`); also *File ▸ Organise day folder by tether…* |
+| **Event tracking** | |
 | `tracking.py` | Event tracks: refinement, range, intensity, MSD, storage (`<name>.tracks.json`, `<name>.tracks.csv`) |
 | `tracking_ui.py` | Event-track column and analysis plots of the Kymograph tab |
-| `help_text.py` | ⓘ explanations |
+| **Helpers** | |
+| `notes.py` | Notes per file, stored as `<name>.notes.txt` next to the .h5 |
+| `organize.py` | Sorts a day folder into one folder per tether (`DNA <n>`); also *File ▸ Organise day folder by tether…* |

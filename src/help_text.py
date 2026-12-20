@@ -693,7 +693,7 @@ default for tracks of ≳ 100 lines; for short tracks use 2–3.</p>
 HELP["track_export"] = ("The tracks CSV", f"""{_STYLE}
 <p>Next to <span class='f'>&lt;file&gt;.tracks.json</span> (your clicks and settings) the viewer
 keeps two CSV files, so the analysis can be done from CSV files alone
-(<span class='f'>track_analysis_example.ipynb</span> in the program folder does it step by step).
+(<span class='f'>notebooks/track_analysis_example.ipynb</span> in the program folder does it step by step).
 <b>Show CSV</b> shows them in Finder.</p>
 <p><b>&lt;file&gt;.kymo.csv</b>: the kymograph. At the top, lines <span class='f'># key = value</span>:
 pixel size, line time, t0 (start of line 0) and the <b>display settings</b> (display mode, colormap,

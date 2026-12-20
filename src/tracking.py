@@ -16,7 +16,7 @@ display), so the numbers do not depend on how the kymograph is shown.
 Tracks are stored next to the data as  <name>.tracks.json  (the .h5 is never changed);
 only the clicks and the settings are stored, the results are recomputed when loaded.
 Next to it, <name>.tracks.csv holds the raw tracking per line (centre, Gaussian fit, range) and
-the settings, for analysis elsewhere (see track_analysis_example.ipynb).
+the settings, for analysis elsewhere (see notebooks/track_analysis_example.ipynb).
 """
 
 import json
