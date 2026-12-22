@@ -17,7 +17,9 @@ import numpy as np  # noqa: E402
 import kymo_io  # noqa: E402
 from thumbnails import _composite  # noqa: E402
 
-DPI = 150
+DPI = 200
+PAGE_W = 7.0          # inches: the text width of an A4 page with ~2 cm margins
+POINTS = 500          # points per channel trace, block-averaged (as the viewer setting)
 LINE = "#257de0"
 FD_COLORS = ["#257de0", "#ec4647", "#008a17", "#9c6ade", "#e08a25"]
 KYMO_MIN, KYMO_MAX, KYMO_GAMMA = 0.0, 3.0, 1.0   # photon counts per pixel, as in the viewer
@@ -31,7 +33,7 @@ TRACES = [  # (channel, label, unit, small panel)
     ("Confocal diagnostics/Excitation Laser Red", "Red laser", "", True),
     ("Confocal diagnostics/Excitation Laser Green", "Green laser", "", True),
 ]
-plt.rcParams.update({"font.size": 8, "axes.spines.top": False, "axes.spines.right": False})
+plt.rcParams.update({"font.size": 7, "axes.spines.top": False, "axes.spines.right": False})
 
 
 def items_in(folder):
@@ -55,55 +57,66 @@ def kymo_rgb(k, max_cols=1500):
     return rgb[:, :n].reshape(rgb.shape[0], n // b, b, 3).mean(axis=2), b
 
 
+def _load(item, key, start_ns, stop_ns, max_points):
+    t, v = kymo_io.load_channel(item.path, key, start_ns, stop_ns, max_points)
+    return np.asarray(t, float), np.asarray(v, float)
+
+
 def kymo_figure(item, out):
     k = kymo_io.load_kymo(item.path, item.name)
     rgb, b = kymo_rgb(k)
     t0 = (k.line_start_ns[0] - k.start_ns) / 1e9
     t1 = t0 + rgb.shape[1] * b * k.line_time_s
     t_end = (k.stop_ns - k.start_ns) / 1e9
+    # start where the stage has stopped moving: its last logged position within the recording
+    start_ns, stage_last = k.start_ns, {}
+    for key in STAGE:
+        try:
+            t, v = _load(item, key, k.start_ns, k.stop_ns, 10 ** 6)
+            if len(t):
+                stage_last[key] = v[-1]
+                if t[-1] < k.stop_ns:
+                    start_ns = max(start_ns, int(t[-1]))
+        except Exception:
+            pass
+    t_start = (start_ns - k.start_ns) / 1e9
     traces = []
     for key, label, unit, small in TRACES:
         try:
-            t, v = kymo_io.load_channel(item.path, key, k.start_ns, k.stop_ns, 3000)
-            if len(t) > 0:
-                traces.append(((np.asarray(t, float) - k.start_ns) / 1e9, np.asarray(v, float),
-                               key, label, unit, small))
+            if key in STAGE:          # logged only while moving: it holds its last value
+                if key not in stage_last:
+                    continue
+                t = np.array([start_ns, k.stop_ns], float)
+                v = np.array([stage_last[key]] * 2)
+            else:
+                t, v = _load(item, key, start_ns, k.stop_ns, POINTS)
+            if len(t):
+                traces.append(((t - k.start_ns) / 1e9, v, key, label, unit, small))
         except Exception:
             pass
-    # start where the stage has stopped moving: its last logged position within the recording
-    t_start = max([tr[0][-1] for tr in traces if tr[2] in STAGE and tr[0][-1] < t_end] + [0.0])
-    ratios = [3.2] + [0.4 if tr[5] else 1 for tr in traces]
-    fig, axes = plt.subplots(len(ratios), 1, sharex=True, figsize=(9, 0.9 * sum(ratios) + 0.6),
+    ratios = [2.6] + [0.4 if tr[5] else 1 for tr in traces]
+    fig, axes = plt.subplots(len(ratios), 1, sharex=True, figsize=(PAGE_W, 7.4),
                              height_ratios=ratios, constrained_layout=True)
     axes = np.atleast_1d(axes)
     axes[0].imshow(rgb, aspect="auto", interpolation="nearest",
                    extent=(t0, t1, rgb.shape[0] * k.pixel_size_um, 0))
     axes[0].set_ylabel("Position (µm)")
     for ax, (t, v, key, label, unit, small) in zip(axes[1:], traces):
-        if kymo_io.is_step(key):
-            ax.plot(t, v, lw=0.8, color=LINE, drawstyle="steps-post")
-        else:
-            m = t >= t_start
-            if key in STAGE:           # logged only while moving: it holds its last value
-                t, v = np.append(t[m], [t_start, t_end]), np.append(v[m], [v[-1], v[-1]])
-                order = np.argsort(t, kind="stable")
-                t, v = t[order], v[order]
-            else:
-                t, v = t[m], v[m]
-            ax.plot(t, v, lw=0.8, color=LINE)
+        ax.plot(t, v, lw=0.7, color=LINE, drawstyle="steps-post" if kymo_io.is_step(key) else "default")
         ax.set_ylabel(label + (f" ({unit})" if unit else ""))
         ax.grid(alpha=0.25)
         if small:
             ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(2))
-            ax.tick_params(axis="y", labelsize=6)
+            ax.tick_params(axis="y", labelsize=5.5)
             ax.margins(y=0.3)
-            ax.yaxis.label.set_size(7)
-            ax.set_ylabel(ax.get_ylabel(), rotation=0, ha="right", va="center")
+            ax.set_ylabel(ax.get_ylabel(), rotation=0, ha="right", va="center", fontsize=6.5)
             lo, hi = np.nanmin(v), np.nanmax(v)
             if hi - lo < 1e-9:         # constant: a small band around the value
                 pad = max(abs(lo) * 0.05, 0.5)
                 ax.set_ylim(lo - pad, hi + pad)
                 ax.set_yticks([lo])
+    for ax in axes:                    # time labels under every panel
+        ax.tick_params(axis="x", labelbottom=True, labelsize=6, pad=1.5)
     fig.align_ylabels(axes)
     axes[-1].set_xlabel("Time since start of recording (s)")
     axes[-1].set_xlim(t_start, t_end)
@@ -111,33 +124,35 @@ def kymo_figure(item, out):
     plt.close(fig)
 
 
-def fd_figure(items, out):
-    fig, ax = plt.subplots(figsize=(6, 4), constrained_layout=True)
-    for it, col in zip(items, FD_COLORS):
-        fd = kymo_io.load_item_fd(it)
-        ax.plot(fd.distance_um, fd.force_pN, ".", ms=2, color=col, label=it.name)
-    ax.set_xlabel("Distance (µm)")
-    ax.set_ylabel("Force 2x (pN)")
-    ax.grid(alpha=0.25)
-    ax.legend(frameon=False, markerscale=4)
-    fig.savefig(out, dpi=DPI)
-    plt.close(fig)
-
-
-def scan_figure(items, out):
-    scans = [kymo_io.load_scan(it.path, it.name) for it in items]
-    s0 = scans[0]
-    aspect = (s0.shape[0] * s0.pixel_size_um[1]) / (s0.shape[1] * s0.pixel_size_um[0])
-    fig, axes = plt.subplots(len(items), 1, figsize=(7, len(items) * (7 * aspect + 0.9)),
-                             constrained_layout=True, squeeze=False)
-    for ax, it, s in zip(axes[:, 0], items, scans):
-        rgb = _composite({c: a.sum(axis=0) for c, a in s.images.items()}, 99.0)
-        ny, nx = rgb.shape[:2]
-        ax.imshow(rgb, interpolation="nearest",
-                  extent=(0, nx * s.pixel_size_um[0], ny * s.pixel_size_um[1], 0))
-        ax.set_title(it.name, fontsize=8)
-        ax.set_xlabel(f"{s.axes[0]} (µm)")
-        ax.set_ylabel(f"{s.axes[1]} (µm)")
+def fd_scan_figure(fds, scans, out):
+    """FD curves (left) and confocal scans (right, stacked) in one compact row."""
+    fig = plt.figure(figsize=(PAGE_W, 2.5), constrained_layout=True)
+    cols = [1, 1.9] if fds and scans else [1]
+    gs = fig.add_gridspec(1, len(cols), width_ratios=cols)
+    if fds:
+        ax = fig.add_subplot(gs[0, 0])
+        for it, col in zip(fds, FD_COLORS):
+            fd = kymo_io.load_item_fd(it)
+            ax.plot(fd.distance_um, fd.force_pN, ".", ms=1.5, color=col, label=it.name)
+        ax.set_xlabel("Distance (µm)")
+        ax.set_ylabel("Force 2x (pN)")
+        ax.grid(alpha=0.25)
+        ax.legend(frameon=False, markerscale=4, fontsize=6, loc="upper left")
+        ax.set_title("FD curves", fontsize=7, loc="left")
+    if scans:
+        sub = gs[0, -1].subgridspec(len(scans), 1)
+        for i, it in enumerate(scans):
+            s = kymo_io.load_scan(it.path, it.name)
+            ax = fig.add_subplot(sub[i, 0])
+            rgb = _composite({c: a.sum(axis=0) for c, a in s.images.items()}, 99.0)
+            ny, nx = rgb.shape[:2]
+            ax.imshow(rgb, interpolation="nearest",
+                      extent=(0, nx * s.pixel_size_um[0], ny * s.pixel_size_um[1], 0))
+            ax.set_title(it.name, fontsize=7, loc="left")
+            ax.set_ylabel(f"{s.axes[1]} (µm)")
+            ax.tick_params(labelsize=6)
+            if i == len(scans) - 1:
+                ax.set_xlabel(f"{s.axes[0]} (µm)")
     fig.savefig(out, dpi=DPI)
     plt.close(fig)
 
@@ -151,11 +166,9 @@ def main(folder, out_dir):
     for i, it in enumerate([it for it in items if it.group == "Kymograph"], 1):
         kymo_figure(it, out_dir / f"kymo_{i}.png")
     fds = [it for it in items if it.group == "FD Curve"]
-    if fds:
-        fd_figure(fds, out_dir / "fd.png")
     scans = [it for it in items if it.group == "Scan"]
-    if scans:
-        scan_figure(scans, out_dir / "confocal.png")
+    if fds or scans:
+        fd_scan_figure(fds, scans, out_dir / "fd_confocal.png")
 
 
 if __name__ == "__main__":
