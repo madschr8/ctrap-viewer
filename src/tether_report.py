@@ -8,7 +8,8 @@ Day folders are taken in date order. For each tether folder (e.g. DNA1.0) in a d
           stage position and laser power below it on a shared time axis (further kymographs
           get a page each);
   last page: the FD curves and confocal scans in one row at the top, and a black line
-          closing the section.
+          closing the section (no FD curves or scans: the line closes the last kymograph page).
+Markers that no kymograph covers are plotted as FD curves. Sections follow recording time.
 A tether with no kymograph gets one page: heading, FD curves and scans, closing line.
 Every tether starts on a new page; each page names its day folder at the bottom right.
 --only takes tether folder names to include only those.
@@ -56,14 +57,22 @@ plt.rcParams.update({"font.size": 6, "axes.spines.top": False, "axes.spines.righ
 def items_in(folder):
     out = []
     for p in sorted(Path(folder).glob("*.h5")):
-        out += [it for it in kymo_io.list_items(str(p)) if it.group != "Marker"]
+        out += kymo_io.list_items(str(p))
     return sorted(out, key=lambda it: it.start_ns)
 
 
+def _first_time(folder):
+    """Earliest Bluelake timestamp in the folder's file names (YYYYMMDD-HHMMSS ...)."""
+    stamps = [m.group(0) for p in Path(folder).glob("*.h5") if (m := re.match(r"\d{8}-\d{6}", p.name))]
+    return min(stamps) if stamps else "~"
+
+
 def tether_folders(day):
-    """Subfolders holding .h5 files, in natural order (DNA2 before DNA10)."""
-    key = lambda p: [int(s) if s.isdigit() else s.lower() for s in re.split(r"(\d+)", p.name)]
-    return sorted([p for p in Path(day).iterdir() if p.is_dir() and any(p.glob("*.h5"))], key=key)
+    """Subfolders holding .h5 files, in recording order (by the time in their file names), then by
+    name in natural order (DNA2 before DNA10)."""
+    nat = lambda p: [int(s) if s.isdigit() else s.lower() for s in re.split(r"(\d+)", p.name)]
+    return sorted([p for p in Path(day).iterdir() if p.is_dir() and any(p.glob("*.h5"))],
+                  key=lambda p: (_first_time(p), nat(p)))
 
 
 def heading(folder):
@@ -77,7 +86,11 @@ def heading(folder):
 
 def _title(fig, title):
     """Heading and the black line that opens a tether section."""
-    fig.text(MARGIN / A4[0], 1 - 0.4 / A4[1], title, fontsize=14, weight="bold", va="top")
+    t = fig.text(MARGIN / A4[0], 1 - 0.4 / A4[1], title, fontsize=14, weight="bold", va="top")
+    room = 0.92 * (A4[0] - 2 * MARGIN) * fig.dpi     # with some slack: saved fonts measure a bit wider
+    r = fig.canvas.get_renderer()
+    while t.get_window_extent(r).width > room and t.get_fontsize() > 7:   # long names: smaller
+        t.set_fontsize(t.get_fontsize() - 0.5)
     _rule(fig, A4[1] - HEAD + 0.15)
 
 
@@ -107,9 +120,10 @@ def _rule(fig, y_in):
     fig.add_artist(plt.Line2D([m, 1 - m], [y_in / A4[1]] * 2, color="#222", lw=1.2))
 
 
-def kymo_page(item, title=None):
+def kymo_page(item, title=None, close=False):
     """An A4 page: kymograph with the channel traces below, from when the stage stopped.
-    With a title, the page opens the tether: heading and black line above the figure."""
+    With a title, the page opens the tether: heading and black line above the figure.
+    With close, the black line that ends the section goes under the figure."""
     k = kymo_io.load_kymo(item.path, item.name)
     rgb, b = kymo_rgb(k)
     t0 = (k.line_start_ns[0] - k.start_ns) / 1e9
@@ -144,11 +158,14 @@ def kymo_page(item, title=None):
 
     fig = plt.figure(figsize=A4, layout="constrained")
     top = (HEAD + 0.1) if title else EDGE
+    bottom = EDGE + 0.15 if close else EDGE
     fig.get_layout_engine().set(w_pad=0.02, h_pad=0.02, hspace=0, wspace=0,
-                                rect=(EDGE / A4[0], EDGE / A4[1], 1 - 2 * EDGE / A4[0],
-                                      1 - (EDGE + top) / A4[1]))
+                                rect=(EDGE / A4[0], bottom / A4[1], 1 - 2 * EDGE / A4[0],
+                                      1 - (bottom + top) / A4[1]))
     if title:
         _title(fig, title)
+    if close:
+        _rule(fig, EDGE)
     ratios = [4.2] + [0.45 if tr[5] else 1.2 for tr in traces]
     axes = fig.subplots(len(ratios), 1, sharex=True, height_ratios=ratios)
     axes = np.atleast_1d(axes)
@@ -189,7 +206,8 @@ def fd_scan_page(fds, scans, title=None):
     if title:
         _title(fig, title)
         top = HEAD + 0.25
-    band = fig.add_gridspec(1, 2 if fds and scans else 1, width_ratios=[1, 1.9] if fds and scans else [1],
+    # FD curves keep their width when there are no scans; scans alone use the whole row
+    band = fig.add_gridspec(1, 2 if fds else 1, width_ratios=[1, 1.9] if fds else [1],
                             left=m + 0.05, right=1 - m, bottom=1 - (top + 3.4) / A4[1], top=1 - top / A4[1],
                             wspace=0.25)
     _rule(fig, A4[1] - top - 3.85)
@@ -221,13 +239,18 @@ def fd_scan_page(fds, scans, title=None):
 
 def tether_pages(folder):
     items = items_in(folder)
-    fds = [it for it in items if it.group == "FD Curve"]
-    scans = [it for it in items if it.group == "Scan"]
     kymos = [it for it in items if it.group == "Kymograph"]
+    scans = [it for it in items if it.group == "Scan"]
+    # a marker that no kymograph covers is plotted as an FD curve (e.g. an FD measurement saved as a
+    # marker); one over a kymograph's time adds nothing
+    covered = lambda m: any(k.start_ns < m.stop_ns and m.start_ns < k.stop_ns for k in kymos)
+    fds = [it for it in items if it.group == "FD Curve" or (it.group == "Marker" and not covered(it))]
     title = heading(folder)
     for i, it in enumerate(kymos):
-        yield kymo_page(it, title if i == 0 else None)
-    yield fd_scan_page(fds, scans, None if kymos else title)
+        last = i == len(kymos) - 1
+        yield kymo_page(it, title if i == 0 else None, close=last and not (fds or scans))
+    if fds or scans or not kymos:
+        yield fd_scan_page(fds, scans, None if kymos else title)
 
 
 def main(out, days, only=()):
