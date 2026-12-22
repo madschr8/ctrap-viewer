@@ -1,19 +1,21 @@
-"""Printable A4 overview of a day's C-Trap data: a few pages per tether.
+"""Printable A4 overview of C-Trap data: a few pages per tether, for one or more day folders.
 
 Usage:
-    python tether_report.py <day folder> <output.pdf> [tether folder name ...]
+    python tether_report.py <output.pdf> <day folder> [<day folder> ...] [--only DNA1.0 DNA2.0 ...]
 
-For each tether folder (e.g. DNA1.0) in the day folder:
+Day folders are taken in date order. For each tether folder (e.g. DNA1.0) in a day folder:
   page 1: the heading ("DNA 1") and a black line, then the kymograph with force, distance,
           stage position and laser power below it on a shared time axis (further kymographs
           get a page each);
   last page: the FD curves and confocal scans in one row at the top, and a black line
           closing the section.
-Every tether starts on a new page. Give tether folder names to include only those.
+A tether with no kymograph gets one page: heading, FD curves and scans, closing line.
+Every tether starts on a new page; each page names its day folder at the bottom right.
+--only takes tether folder names to include only those.
 """
 
+import argparse
 import re
-import sys
 from pathlib import Path
 
 import matplotlib
@@ -64,9 +66,19 @@ def tether_folders(day):
     return sorted([p for p in Path(day).iterdir() if p.is_dir() and any(p.glob("*.h5"))], key=key)
 
 
-def heading(folder, items):
-    tethers = {it.tether for it in items if it.tether}
-    return f"DNA {tethers.pop()}" if len(tethers) == 1 else Path(folder).name
+def heading(folder):
+    """'DNA1.0' -> 'DNA 1', 'DNA2.1' -> 'DNA 2.1'; any other folder name as it is."""
+    m = re.match(r"DNA\s*(\d+(?:\.\d+)?)$", Path(folder).name, re.I)
+    if not m:
+        return Path(folder).name
+    n = m.group(1)
+    return "DNA " + (n[:-2] if n.endswith(".0") else n)
+
+
+def _title(fig, title):
+    """Heading and the black line that opens a tether section."""
+    fig.text(MARGIN / A4[0], 1 - 0.4 / A4[1], title, fontsize=14, weight="bold", va="top")
+    _rule(fig, A4[1] - HEAD + 0.15)
 
 
 def _load(item, key, start_ns, stop_ns, max_points):
@@ -136,8 +148,7 @@ def kymo_page(item, title=None):
                                 rect=(EDGE / A4[0], EDGE / A4[1], 1 - 2 * EDGE / A4[0],
                                       1 - (EDGE + top) / A4[1]))
     if title:
-        fig.text(MARGIN / A4[0], 1 - 0.4 / A4[1], title, fontsize=14, weight="bold", va="top")
-        _rule(fig, A4[1] - HEAD + 0.15)
+        _title(fig, title)
     ratios = [4.2] + [0.45 if tr[5] else 1.2 for tr in traces]
     axes = fig.subplots(len(ratios), 1, sharex=True, height_ratios=ratios)
     axes = np.atleast_1d(axes)
@@ -169,13 +180,19 @@ def kymo_page(item, title=None):
     return fig
 
 
-def fd_scan_page(fds, scans):
-    """FD curves (left) and confocal scans (right) at the top of the page, then the closing line."""
+def fd_scan_page(fds, scans, title=None):
+    """FD curves (left) and confocal scans (right) at the top of the page, then the closing line.
+    With a title (a tether without kymographs), the heading and its line come first."""
     fig = plt.figure(figsize=A4)
     m = MARGIN / A4[0]
+    top = 0.5
+    if title:
+        _title(fig, title)
+        top = HEAD + 0.25
     band = fig.add_gridspec(1, 2 if fds and scans else 1, width_ratios=[1, 1.9] if fds and scans else [1],
-                            left=m + 0.05, right=1 - m, bottom=1 - 3.9 / A4[1], top=1 - 0.5 / A4[1], wspace=0.25)
-    _rule(fig, A4[1] - 4.35)
+                            left=m + 0.05, right=1 - m, bottom=1 - (top + 3.4) / A4[1], top=1 - top / A4[1],
+                            wspace=0.25)
+    _rule(fig, A4[1] - top - 3.85)
     if fds:
         ax = fig.add_subplot(band[0, 0])
         for it, col in zip(fds, FD_COLORS):
@@ -207,26 +224,30 @@ def tether_pages(folder):
     fds = [it for it in items if it.group == "FD Curve"]
     scans = [it for it in items if it.group == "Scan"]
     kymos = [it for it in items if it.group == "Kymograph"]
-    title = heading(folder, items)
+    title = heading(folder)
     for i, it in enumerate(kymos):
         yield kymo_page(it, title if i == 0 else None)
-    if not kymos:                      # still open the section with the heading
-        fig = plt.figure(figsize=A4)
-        fig.text(MARGIN / A4[0], 1 - 0.4 / A4[1], title, fontsize=14, weight="bold", va="top")
-        _rule(fig, A4[1] - HEAD + 0.15)
-        yield fig
-    yield fd_scan_page(fds, scans)
+    yield fd_scan_page(fds, scans, None if kymos else title)
 
 
-def main(day, out, only=()):
-    folders = [f for f in tether_folders(day) if not only or f.name in only]
+def main(out, days, only=()):
+    days = sorted((Path(d) for d in days), key=lambda d: d.name)   # folder names start with the date
     with PdfPages(out) as pdf:
-        for folder in folders:
-            print(folder.name)
-            for fig in tether_pages(folder):
-                pdf.savefig(fig)
-                plt.close(fig)
+        for day in days:
+            for folder in tether_folders(day):
+                if only and folder.name not in only:
+                    continue
+                print(day.name, folder.name)
+                for fig in tether_pages(folder):
+                    fig.text(1 - MARGIN / A4[0], 0.2 / A4[1], day.name, ha="right", fontsize=6, color="#888")
+                    pdf.savefig(fig)
+                    plt.close(fig)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], sys.argv[3:])
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("out")
+    ap.add_argument("days", nargs="+")
+    ap.add_argument("--only", nargs="*", default=())
+    a = ap.parse_args()
+    main(a.out, a.days, a.only)
