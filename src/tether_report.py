@@ -13,7 +13,7 @@ Markers that no kymograph covers are plotted as FD curves. Sections follow recor
 A tether with no kymograph gets one page: heading, FD curves and scans, closing line.
 Every tether starts on a new page; each page names its day folder at the bottom right.
 --only takes tether folder names to include only those; --channels Red shows only the red channel
-on the kymographs (default: all).
+on the kymographs (default: all); --hide-heading <folder> leaves that section's heading blank.
 """
 
 import argparse
@@ -243,7 +243,7 @@ def fd_scan_page(fds, scans, title=None):
     return fig
 
 
-def tether_pages(folder):
+def tether_pages(folder, show_heading=True):
     items = items_in(folder)
     kymos = [it for it in items if it.group == "Kymograph"]
     scans = [it for it in items if it.group == "Scan"]
@@ -251,7 +251,7 @@ def tether_pages(folder):
     # marker); one over a kymograph's time adds nothing
     covered = lambda m: any(k.start_ns < m.stop_ns and m.start_ns < k.stop_ns for k in kymos)
     fds = [it for it in items if it.group == "FD Curve" or (it.group == "Marker" and not covered(it))]
-    title = heading(folder)
+    title = heading(folder) if show_heading else " "   # blank: keeps the space and the line
     for i, it in enumerate(kymos):
         last = i == len(kymos) - 1
         yield kymo_page(it, title if i == 0 else None, close=last and not (fds or scans))
@@ -259,7 +259,7 @@ def tether_pages(folder):
         yield fd_scan_page(fds, scans, None if kymos else title)
 
 
-def main(out, days, only=()):
+def main(out, days, only=(), hide_heading=()):
     days = sorted((Path(d) for d in days), key=lambda d: d.name)   # folder names start with the date
     with PdfPages(out) as pdf:
         for day in days:
@@ -267,7 +267,7 @@ def main(out, days, only=()):
                 if only and folder.name not in only:
                     continue
                 print(day.name, folder.name)
-                for fig in tether_pages(folder):
+                for fig in tether_pages(folder, folder.name not in hide_heading):
                     fig.text(1 - MARGIN / A4[0], 0.2 / A4[1], day.name, ha="right", fontsize=6, color="#888")
                     pdf.savefig(fig)
                     plt.close(fig)
@@ -278,8 +278,10 @@ if __name__ == "__main__":
     ap.add_argument("out")
     ap.add_argument("days", nargs="+")
     ap.add_argument("--only", nargs="*", default=())
+    ap.add_argument("--hide-heading", nargs="+", default=(), metavar="FOLDER",
+                    help="tether folder names whose heading is left blank (space for a note)")
     ap.add_argument("--channels", nargs="+", default=list(KYMO_CHANNELS),
                     help="colour channels to show on the kymographs, e.g. --channels Red")
     a = ap.parse_args()
     KYMO_CHANNELS = tuple(c.capitalize() for c in a.channels)
-    main(a.out, a.days, a.only)
+    main(a.out, a.days, a.only, a.hide_heading)
