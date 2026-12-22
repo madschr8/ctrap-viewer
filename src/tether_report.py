@@ -12,7 +12,8 @@ Day folders are taken in date order. For each tether folder (e.g. DNA1.0) in a d
 Markers that no kymograph covers are plotted as FD curves. Sections follow recording time.
 A tether with no kymograph gets one page: heading, FD curves and scans, closing line.
 Every tether starts on a new page; each page names its day folder at the bottom right.
---only takes tether folder names to include only those.
+--only takes tether folder names to include only those; --channels Red shows only the red channel
+on the kymographs (default: all).
 """
 
 import argparse
@@ -38,6 +39,7 @@ POINTS = 500          # points per channel trace, block-averaged (as the viewer 
 LINE = "#257de0"
 FD_COLORS = ["#257de0", "#ec4647", "#008a17", "#9c6ade", "#e08a25"]
 KYMO_MIN, KYMO_MAX, KYMO_GAMMA = 0.0, 2.0, 1.0   # photon counts per pixel, as in the viewer
+KYMO_CHANNELS = ("Red", "Green", "Blue")   # colour channels shown on kymographs (--channels)
 CH_RGB = {"Red": (1, 0, 0), "Green": (0, 1, 0), "Blue": (0.2, 0.5, 1)}
 STAGE = ("Diagnostics/Microstage position X", "Diagnostics/Microstage position Y")
 TRACES = [  # (channel, label, unit, small panel)
@@ -104,6 +106,8 @@ def kymo_rgb(k, max_cols=2000):
     resolution like the viewer does, then averaged in time down to at most max_cols columns."""
     rgb = None
     for ch, a in k.images.items():
+        if ch not in KYMO_CHANNELS:
+            continue
         x = np.clip((a.astype(float) - KYMO_MIN) / (KYMO_MAX - KYMO_MIN), 0, 1) ** (1 / KYMO_GAMMA)
         layer = x[..., None] * np.array(CH_RGB[ch])
         rgb = layer if rgb is None else rgb + layer
@@ -172,7 +176,9 @@ def kymo_page(item, title=None, close=False):
     axes[0].imshow(rgb, aspect="auto", interpolation="nearest",
                    extent=(t0, t1, rgb.shape[0] * k.pixel_size_um, 0))
     axes[0].set_ylabel("Position (µm)")
-    axes[0].set_title(f"{item.name}   ·   min {KYMO_MIN:g}, max {KYMO_MAX:g}, gamma {KYMO_GAMMA:g}",
+    shown = [c for c in KYMO_CHANNELS if c in k.images]
+    chans = "" if len(shown) == len(k.images) else "   ·   " + " + ".join(shown) + " only"
+    axes[0].set_title(f"{item.name}   ·   min {KYMO_MIN:g}, max {KYMO_MAX:g}, gamma {KYMO_GAMMA:g}{chans}",
                       loc="left", fontsize=7)
     for ax, (t, v, key, label, unit, small) in zip(axes[1:], traces):
         ax.plot(t, v, lw=0.6, color=LINE, drawstyle="steps-post" if kymo_io.is_step(key) else "default")
@@ -272,5 +278,8 @@ if __name__ == "__main__":
     ap.add_argument("out")
     ap.add_argument("days", nargs="+")
     ap.add_argument("--only", nargs="*", default=())
+    ap.add_argument("--channels", nargs="+", default=list(KYMO_CHANNELS),
+                    help="colour channels to show on the kymographs, e.g. --channels Red")
     a = ap.parse_args()
+    KYMO_CHANNELS = tuple(c.capitalize() for c in a.channels)
     main(a.out, a.days, a.only)
