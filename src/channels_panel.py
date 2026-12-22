@@ -20,6 +20,22 @@ from widgets import VerticalButton, copy_button, info_button, value_box
 
 LINE = "#257de0"
 PHOTON_COLOR = {"Red": "#ec4647", "Green": "#008a17", "Blue": "#257de0"}
+
+# one-line y labels for channels whose "group\nname" label is too long: on short plots the
+# two-line labels run into each other
+SHORT_LABEL = {
+    "Diagnostics/Microstage position X": "Stage X",
+    "Diagnostics/Microstage position Y": "Stage Y",
+    "Confocal diagnostics/Excitation Laser Red": "Red laser",
+    "Confocal diagnostics/Excitation Laser Green": "Green laser",
+    "Confocal diagnostics/Excitation Laser Blue": "Blue laser",
+}
+
+
+def y_label(key, unit):
+    group, name = key.split("/", 1)
+    text = SHORT_LABEL.get(key, f"{group}\n{name}")
+    return text + (f" ({unit})" if unit else "")
 CURSOR = "#191919"
 SCROLL_STEPS = 10000
 
@@ -265,8 +281,7 @@ class ChannelsPanel(QtWidgets.QWidget):
                 else:
                     (ln,) = ax.plot((t - origin) / 1e9, v * scale, lw=1, color=color,
                                     marker="." if len(v) < 300 else None, ms=3)
-                group, name = key.split("/", 1)
-                ax.set_ylabel(f"{group}\n{name}" + (f" ({unit})" if unit else ""), fontsize=8)
+                ax.set_ylabel(y_label(key, unit), fontsize=8)
                 ax.grid(alpha=0.25)
                 ax.tick_params(labelsize=8)
                 self.lines[key] = (ax, ln, unit, scale)
