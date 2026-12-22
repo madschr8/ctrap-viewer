@@ -7,8 +7,8 @@ For each tether folder (e.g. DNA1.0) in the day folder:
   page 1: the heading ("DNA 1") and a black line, then the kymograph with force, distance,
           stage position and laser power below it on a shared time axis (further kymographs
           get a page each);
-  last page: blank space for handwritten notes, the FD curves and confocal scans in one row,
-          and a black line closing the section.
+  last page: the FD curves and confocal scans in one row at the top, and a black line
+          closing the section.
 Every tether starts on a new page. Give tether folder names to include only those.
 """
 
@@ -150,6 +150,7 @@ def kymo_page(item, title=None):
         ax.plot(t, v, lw=0.6, color=LINE, drawstyle="steps-post" if kymo_io.is_step(key) else "default")
         ax.set_ylabel(label + (f" ({unit})" if unit else ""))
         ax.grid(alpha=0.25, lw=0.4)
+        ax.ticklabel_format(axis="y", useOffset=False)   # plain values, no "+1.35e1" above the axis
         if small:
             ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(2))
             ax.tick_params(axis="y", labelsize=5)
@@ -169,12 +170,12 @@ def kymo_page(item, title=None):
 
 
 def fd_scan_page(fds, scans):
-    """Blank space for notes, then FD curves (left) and confocal scans (right), then the closing line."""
+    """FD curves (left) and confocal scans (right) at the top of the page, then the closing line."""
     fig = plt.figure(figsize=A4)
     m = MARGIN / A4[0]
     band = fig.add_gridspec(1, 2 if fds and scans else 1, width_ratios=[1, 1.9] if fds and scans else [1],
-                            left=m + 0.05, right=1 - m, bottom=1.0 / A4[1], top=4.4 / A4[1], wspace=0.25)
-    _rule(fig, 0.55)
+                            left=m + 0.05, right=1 - m, bottom=1 - 3.9 / A4[1], top=1 - 0.5 / A4[1], wspace=0.25)
+    _rule(fig, A4[1] - 4.35)
     if fds:
         ax = fig.add_subplot(band[0, 0])
         for it, col in zip(fds, FD_COLORS):
