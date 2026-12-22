@@ -5,6 +5,8 @@ Run:  python ctrap_viewer.py [file.h5]
 """
 
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -77,8 +79,35 @@ class MainWindow(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(0, lambda: self.open_path(arg))
         else:
             last = QtCore.QSettings().value("last_file")
-            if last and Path(last).is_file():
-                QtCore.QTimer.singleShot(0, lambda: self.browser.open_file(last))
+            if last:
+                QtCore.QTimer.singleShot(0, lambda: self.reopen_last(last))
+
+    def reopen_last(self, last, timeout_s=5):
+        """Reopen the last file, checking first in a thread that its drive answers: a hung
+        network mount (ERDA) would otherwise freeze the app before its window appears."""
+        found = []
+
+        def check():
+            try:
+                found.append(Path(last).is_file())
+            except OSError:              # e.g. "Device not configured": the mount has dropped
+                found.append(None)
+        threading.Thread(target=check, daemon=True).start()
+        t_end = time.monotonic() + timeout_s
+
+        def poll():
+            if found:
+                if found[0]:
+                    self.browser.open_file(last)
+                elif found[0] is None:
+                    self.statusBar().showMessage(f"Did not reopen {Path(last).name}: its drive is not "
+                                                 "available (is the ERDA mount connected?).")
+            elif time.monotonic() < t_end:
+                QtCore.QTimer.singleShot(100, poll)
+            else:
+                self.statusBar().showMessage(f"Did not reopen {Path(last).name}: its drive is not "
+                                             "responding (is the ERDA mount connected?).")
+        poll()
 
     def organise_day(self):
         """Show organize.plan() for the current day folder and move the files after confirmation."""
