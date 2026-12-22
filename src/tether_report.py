@@ -4,10 +4,11 @@ Usage:
     python tether_report.py <day folder> <output.pdf> [tether folder name ...]
 
 For each tether folder (e.g. DNA1.0) in the day folder:
-  page 1: the heading ("DNA 1"), blank space for handwritten notes, then the FD curves and
-          confocal scans in one row;
-  then one full page per kymograph: the image with force, distance, stage position and
-          laser power below it on a shared time axis.
+  page 1: the heading ("DNA 1") and a black line, then the kymograph with force, distance,
+          stage position and laser power below it on a shared time axis (further kymographs
+          get a page each);
+  last page: blank space for handwritten notes, the FD curves and confocal scans in one row,
+          and a black line closing the section.
 Every tether starts on a new page. Give tether folder names to include only those.
 """
 
@@ -27,7 +28,9 @@ import kymo_io  # noqa: E402
 from thumbnails import _composite  # noqa: E402
 
 A4 = (8.27, 11.69)    # inches, portrait
-EDGE = 0.25           # inches kept free at the page edge on the kymograph pages (printers need some)
+MARGIN = 0.5          # inches: side margin; the heading line and the closing line span the page within it
+EDGE = MARGIN        # inches kept free around the kymograph figure, in line with the black lines
+HEAD = 0.95           # inches at the top of a tether's first page for the heading and its line
 POINTS = 500          # points per channel trace, block-averaged (as the viewer setting)
 LINE = "#257de0"
 FD_COLORS = ["#257de0", "#ec4647", "#008a17", "#9c6ade", "#e08a25"]
@@ -86,8 +89,15 @@ def kymo_rgb(k, max_cols=2000):
 
 
 # --------------------------------------------------------------------------- pages
-def kymo_page(item):
-    """One full A4 page: kymograph with the channel traces below, from when the stage stopped."""
+def _rule(fig, y_in):
+    """The black line that opens and closes a tether section, y_in inches from the bottom."""
+    m = MARGIN / A4[0]
+    fig.add_artist(plt.Line2D([m, 1 - m], [y_in / A4[1]] * 2, color="#222", lw=1.2))
+
+
+def kymo_page(item, title=None):
+    """An A4 page: kymograph with the channel traces below, from when the stage stopped.
+    With a title, the page opens the tether: heading and black line above the figure."""
     k = kymo_io.load_kymo(item.path, item.name)
     rgb, b = kymo_rgb(k)
     t0 = (k.line_start_ns[0] - k.start_ns) / 1e9
@@ -121,8 +131,13 @@ def kymo_page(item):
             pass
 
     fig = plt.figure(figsize=A4, layout="constrained")
+    top = (HEAD + 0.1) if title else EDGE
     fig.get_layout_engine().set(w_pad=0.02, h_pad=0.02, hspace=0, wspace=0,
-                                rect=(EDGE / A4[0], EDGE / A4[1], 1 - 2 * EDGE / A4[0], 1 - 2 * EDGE / A4[1]))
+                                rect=(EDGE / A4[0], EDGE / A4[1], 1 - 2 * EDGE / A4[0],
+                                      1 - (EDGE + top) / A4[1]))
+    if title:
+        fig.text(MARGIN / A4[0], 1 - 0.4 / A4[1], title, fontsize=14, weight="bold", va="top")
+        _rule(fig, A4[1] - HEAD + 0.15)
     ratios = [4.2] + [0.45 if tr[5] else 1.2 for tr in traces]
     axes = fig.subplots(len(ratios), 1, sharex=True, height_ratios=ratios)
     axes = np.atleast_1d(axes)
@@ -153,16 +168,13 @@ def kymo_page(item):
     return fig
 
 
-def first_page(title, fds, scans):
-    """Heading, blank space for notes, then FD curves (left) and confocal scans (right)."""
+def fd_scan_page(fds, scans):
+    """Blank space for notes, then FD curves (left) and confocal scans (right), then the closing line."""
     fig = plt.figure(figsize=A4)
-    m = 0.7 / A4[0]                     # side margin as a fraction of the width
-    fig.text(m, 1 - 0.75 / A4[1], title, fontsize=20, weight="bold", va="top")
-    fig.add_artist(plt.Line2D([m, 1 - m], [1 - 1.15 / A4[1]] * 2, color="#333", lw=1.2))
-    fig.text(m, 1 - 1.35 / A4[1], "Notes", fontsize=8, color="#999", va="top")
-    # bottom band: FD curves and confocal scans, about a third of the page
+    m = MARGIN / A4[0]
     band = fig.add_gridspec(1, 2 if fds and scans else 1, width_ratios=[1, 1.9] if fds and scans else [1],
-                            left=m + 0.05, right=1 - m, bottom=0.6 / A4[1], top=4.0 / A4[1], wspace=0.25)
+                            left=m + 0.05, right=1 - m, bottom=1.0 / A4[1], top=4.4 / A4[1], wspace=0.25)
+    _rule(fig, 0.55)
     if fds:
         ax = fig.add_subplot(band[0, 0])
         for it, col in zip(fds, FD_COLORS):
@@ -193,10 +205,16 @@ def tether_pages(folder):
     items = items_in(folder)
     fds = [it for it in items if it.group == "FD Curve"]
     scans = [it for it in items if it.group == "Scan"]
-    yield first_page(heading(folder, items), fds, scans)
-    for it in items:
-        if it.group == "Kymograph":
-            yield kymo_page(it)
+    kymos = [it for it in items if it.group == "Kymograph"]
+    title = heading(folder, items)
+    for i, it in enumerate(kymos):
+        yield kymo_page(it, title if i == 0 else None)
+    if not kymos:                      # still open the section with the heading
+        fig = plt.figure(figsize=A4)
+        fig.text(MARGIN / A4[0], 1 - 0.4 / A4[1], title, fontsize=14, weight="bold", va="top")
+        _rule(fig, A4[1] - HEAD + 0.15)
+        yield fig
+    yield fd_scan_page(fds, scans)
 
 
 def main(day, out, only=()):
