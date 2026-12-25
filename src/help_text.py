@@ -533,13 +533,49 @@ be written to, both files go to ~/C-Trap notes/&lt;folder&gt;/.</p>
 so the real event may be longer than measured (censored).</p>
 """)
 
+HELP["track_pair"] = ("Red + green events", f"""{_STYLE}
+<p>For one molecule with two fluorophores whose red and green signals look different (one
+starts later, bleaches or blinks). The event is stored as <b>two tracks with the same event
+number</b>, one measured on the Red and one on the Green photon counts. Each part has its own path,
+range and background and is computed exactly like any other track.</p>
+<p><b>Marking</b> (button or <b>E</b> on the plot):</p>
+<ol>
+ <li>Click along the <b>red</b> part and press Enter (or double-click / right-click).</li>
+ <li>Click along the <b>green</b> part and press Enter. The tool is then ready for the red part of
+     the next event.</li>
+</ol>
+<p><b>Esc</b> removes the points you have clicked; Esc without points stops marking. If the red part was
+already finished, it stays as a single track.</p>
+<p>While you mark a part (also with <i>Redraw path</i>), the kymograph shows <b>only that channel</b>,
+with its current contrast, so the other colour does not influence where you click. While you mark green, only the start (its number)
+and the end (◂) of the red part are drawn. Your own display
+comes back afterwards; the temporary view is never saved as display settings.</p>
+<p><b>Link red + green…</b> joins the selected track with an existing track of the other colour (one
+channel must be Red, the other Green). <b>Unlink</b> makes them two events again. Deleting one part
+keeps the other as a single track.</p>
+<p><b>On the plot</b> both parts have the same colour and number: <b>3R</b> (solid line, number at its
+start) and <b>3G</b> (dashed line, number at its end). A dotted line connects their starts. The plots
+below show the other part dashed, in its own colour; the MSD is of the selected part only.</p>
+<p><b>Comparison</b> under the list, from the first and last line of each part (Δt = line time):</p>
+<p class='f'>duration = (last − first + 1) · Δt<br>
+start difference = (first<sub>green</sub> − first<sub>red</sub>) · Δt<br>
+end difference = (last<sub>green</sub> − last<sub>red</sub>) · Δt<br>
+both visible = number of lines in both parts · Δt<br>
+first start to last end = (max(last) − min(first) + 1) · Δt</p>
+<p>If one fluorophore bleaches while the protein stays bound, <i>first start to last end</i> is the
+better estimate of the dwell time. It also includes a gap, if the parts do not overlap.</p>
+<p><b>Settings</b>: the two parts share their type; all other settings belong to each part. Their
+channel is fixed while they are linked, also with “Apply these settings to all tracks”.</p>
+""")
+
 HELP["track_label"] = ("Track type", f"""{_STYLE}
 <p>A free label (single, condensate, other, or type your own), stored with the track and
 written to every row of the .tracks.csv so you can group the tracks later. It does not change any
 calculation.</p>
 <p>The settings in this box belong to the <b>selected</b> track: changing them recomputes that
 track. With no track selected (Esc on the plot, or click on empty space) they are the settings
-for the next track you mark. A new track always gets the settings shown here.</p>
+for the next track you mark. A new track always gets the settings shown here
+(except the channel, while a part of a red + green event is selected or being marked).</p>
 """)
 
 HELP["track_channel"] = ("Track channel", f"""{_STYLE}
@@ -720,6 +756,9 @@ on this line (Refinement = Gaussian fit only), in photons of the profile used (s
 <li><b>lo_px, hi_px</b>: the spatial range, first and last pixel (inclusive).</li>
 <li><b>profile_sigma_px</b>: σ of the track's mean profile (same on every row of a track; used
 by “± k·σ”).</li>
+<li><b>event</b> (last column): the event number shown in the viewer. The red and green part of one
+event share it, so count events, not tracks. Empty in rows written before this column existed:
+use the track number there.</li>
 <li><b>channel … msd_fit_lags</b>: the settings of the track (same on every row of a track).</li>
 </ul>
 <p>Saved in the same folder as the .tracks.json (next to the .h5, or ~/C-Trap notes/&lt;folder&gt;/

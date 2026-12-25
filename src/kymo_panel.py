@@ -153,6 +153,7 @@ class KymoPanel(QtWidgets.QWidget):
         self.tracks.enabled = bool(on)
         if not on:
             self.tracks.mark_btn.setChecked(False)
+            self.tracks.pair_btn.setChecked(False)
         if self.kymo is not None:
             self.tracks.draw_overlay(new_image=True)
 
@@ -234,7 +235,7 @@ class KymoPanel(QtWidgets.QWidget):
         ax.imshow(img, cmap=cmap, vmin=0, vmax=1, aspect="auto",
                   interpolation="nearest", extent=extent)
         ax.set_ylabel("Position (µm)")
-        ax.set_title(k.name)
+        ax.set_title(k.name + (f"  ({self.ctrl.solo} only while marking)" if self.ctrl.solo else ""))
         if axt is None:
             ax.set_xlabel("Time (s)")
         else:

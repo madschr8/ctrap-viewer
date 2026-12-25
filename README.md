@@ -55,6 +55,10 @@ the window. The last opened file is reopened at start.
     the .h5 (clicks + settings; results are recomputed), plus `<name>.tracks.csv` with the raw
     tracking per line (centre, Gaussian fit, range lo…hi, settings) and `<name>.kymo.csv` with the
     photon counts and the display settings (a kymograph with tracks reopens with those settings).
+    **Red + green events**: for one molecule with two fluorophores, *Mark red + green event* (or
+    **E**) lets you mark the red part and then the green part, each with only its own channel
+    shown. They are two tracks (3R and 3G) with the same `event` number in the CSV; the column
+    compares their durations, starts and ends. Existing tracks can be linked and unlinked.
     Background per track: local bands next to the event, a *marked region* (one rectangle per
     kymograph over an empty part, its mean used for all lines), or none.
     `notebooks/track_analysis_example.ipynb` redraws the kymograph and recomputes intensity, background,

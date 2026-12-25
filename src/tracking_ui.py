@@ -12,6 +12,7 @@ import matplotlib
 import matplotlib.colors as mcolors
 import matplotlib.patheffects as pe
 import numpy as np
+from scipy.ndimage import uniform_filter1d
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
@@ -28,6 +29,7 @@ CANDIDATES = ["#00e5ff", "#ffee00", "#ff2bd6", "#00ff6a", "#ffffff", "#3d8bff", 
               "#b388ff", "#c6ff00", "#ff1744"]
 N_COLORS = 6
 PICK_PX = 10          # a click within this many screen points of a track selects it
+PART_COLOR = {"Red": "#d62728", "Green": "#1a8f3c"}     # two-colour events in the analysis plots
 DRAG_PX = 6           # the mouse must move this many screen points with the button down to pan
 # (matplotlib gives mouse positions in device pixels: 2 per point on a Retina screen, so both
 # distances are multiplied by the canvas's device pixel ratio where they are used)
@@ -91,6 +93,7 @@ class TrackTool(QtCore.QObject):
         self._region_drag = None     # (t, x) where the drag of a new background region started
         self._region_rect = None
         self.replace = None          # track whose path is being redrawn
+        self.pair_first = None       # red part of the two-colour event whose green part is next
         self.defaults = tr.TrackParams()
         self._artists = []
         self._rubber = None
@@ -137,6 +140,12 @@ class TrackTool(QtCore.QObject):
         self.mark_btn.setStyleSheet("QPushButton:checked { background: #1d5fb0; color: white; font-weight: bold }")
         self.mark_btn.toggled.connect(self.set_marking)
         v.addWidget(with_info(self.mark_btn, "tracks"))
+        self.pair_btn = QtWidgets.QPushButton("✎  Mark red + green event  (E)")
+        self.pair_btn.setCheckable(True)
+        self.pair_btn.setToolTip("Mark the red part of an event, then its green part: two tracks, one event")
+        self.pair_btn.setStyleSheet(self.mark_btn.styleSheet())
+        self.pair_btn.toggled.connect(self.set_pair_marking)
+        v.addWidget(with_info(self.pair_btn, "track_pair"))
         self.hint = QtWidgets.QLabel()
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color: #555")
@@ -156,7 +165,7 @@ class TrackTool(QtCore.QObject):
 
         self.table = QtWidgets.QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["#", "Type", "Start s", "Dur s", "I", "D µm²/s"])
-        for i, tip in enumerate(["Track number (colour on the plot)", "Type label", "Start time (s)",
+        for i, tip in enumerate(["Event number (colour on the plot); R / G = red / green part of one event", "Type label", "Start time (s)",
                                  "Duration (s); ◂/▸ = touches the start/end of the kymograph",
                                  "Mean intensity: photons per line, background subtracted",
                                  "Diffusion coefficient from the MSD fit (µm²/s)"]):
@@ -185,6 +194,19 @@ class TrackTool(QtCore.QObject):
             row.addWidget(b)
         row.addWidget(info_button("track_export"))
         v.addLayout(row)
+
+        row = QtWidgets.QHBoxLayout()
+        self.link_btn = QtWidgets.QPushButton("Link…")
+        self.link_btn.clicked.connect(self.link_clicked)
+        row.addWidget(self.link_btn)
+        row.addWidget(info_button("track_pair"))
+        row.addStretch()
+        v.addLayout(row)
+        self.pair_lbl = QtWidgets.QLabel()
+        self.pair_lbl.setWordWrap(True)
+        self.pair_lbl.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.pair_lbl.hide()
+        v.addWidget(self.pair_lbl)
 
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
@@ -274,6 +296,7 @@ class TrackTool(QtCore.QObject):
                    self.edge_lines, self.bg_gap, self.bg_width, self.bg_lines, self.msd_lags):
             sb.valueChanged.connect(self.params_changed)
         self.apply_all = QtWidgets.QPushButton("Apply these settings to all tracks")
+        self.apply_all.setToolTip("The parts of red + green events keep their own channel")
         self.apply_all.clicked.connect(self.apply_to_all)
         f.addRow(self.apply_all)
         v.addWidget(box)
@@ -327,6 +350,7 @@ class TrackTool(QtCore.QObject):
         self.channel.clear()
         self.channel.addItems(chans)
         self.channel.blockSignals(False)
+        self.pair_btn.setEnabled(all(c in kymo.images for c in tr.PAIR))
         if self.defaults.channel not in chans:
             self.defaults.channel = tr.default_channel(kymo)
         try:
@@ -362,13 +386,105 @@ class TrackTool(QtCore.QObject):
             tr.analyse(self.kymo, t, self.bg_region)
         except Exception as e:          # keep the track; show why it could not be measured
             t.result = None
-            self.status.setText(f"Track {t.id}: {e}")
+            self.status.setText(f"Track {self.name(t)}: {e}")
 
     def kymo_ax(self):
         return self.p.kymo_ax()
 
     def color(self, t):
-        return self.palette[(t.id - 1) % len(self.palette)]
+        return self.palette[(t.event - 1) % len(self.palette)]
+
+    # ================================================================== two-colour events
+    def partner(self, t):
+        return None if t is None else tr.partner(t, self.tracks)
+
+    def two_colour(self, t):
+        """True if t is (or is about to become) a part of a red + green event: its channel is fixed."""
+        return t is not None and (t is self.pair_first or self.partner(t) is not None)
+
+    def name(self, t):
+        """The number shown for a track: 3, or 3R / 3G for the parts of a two-colour event."""
+        return f"{t.event}{t.params.channel[:1] if self.partner(t) is not None else ''}"
+
+    def parts(self, t):
+        """(red, green) of the two-colour event t belongs to, or None if it is not one / not measured."""
+        q = self.partner(t)
+        if q is None or t.result is None or q.result is None:
+            return None
+        return (t, q) if t.params.channel == tr.PAIR[0] else (q, t)
+
+    def link_clicked(self):
+        """Selected track is part of a pair: unlink. Otherwise: menu of the tracks it can be linked with."""
+        t = self.selected
+        if t is None:
+            return
+        if self.partner(t) is not None:
+            t.event = 0
+            self.renumber()
+            self.reselect()
+            return
+        menu = QtWidgets.QMenu(self.link_btn)
+        cand = self.link_candidates(t)
+        for q in cand:
+            r = q.result
+            menu.addAction(f"Link with track {self.name(q)}  ({q.params.channel}, {r.t[0]:.1f}–{r.t[-1]:.1f} s)",
+                           lambda q=q: self.link(t, q))
+        if not cand:
+            menu.addAction("No track to link with: one must have channel Red and the other Green"
+                           ).setEnabled(False)
+        menu.exec_(self.link_btn.mapToGlobal(QtCore.QPoint(0, self.link_btn.height())))
+
+    def link_candidates(self, t):
+        """Unlinked tracks of the other colour, nearest in time first (at most 12)."""
+        if t.result is None or t.params.channel not in tr.PAIR:
+            return []
+        other = tr.PAIR[1 - tr.PAIR.index(t.params.channel)]
+        a = t.result
+        gap = lambda q: (max(q.result.t[0] - a.t[-1], a.t[0] - q.result.t[-1], 0),
+                         abs(q.result.t[0] - a.t[0]))
+        return sorted((q for q in self.tracks if q is not t and q.result is not None
+                       and q.params.channel == other and self.partner(q) is None), key=gap)[:12]
+
+    def link(self, t, q):
+        q.event = t.event
+        q.label = t.label
+        self.renumber()
+        self.reselect()
+
+    def reselect(self):
+        """Save and redraw after (un)linking; the selected track's channel box may be (un)locked."""
+        self.update_enabled()
+        self.changed()
+
+    def update_pair_label(self):
+        p = self.parts(self.selected) if self.selected is not None else None
+        self.pair_lbl.setVisible(p is not None)
+        if p is None:
+            return
+        d = tr.pair_times(p[0].result, p[1].result)
+
+        def diff(v, verb):
+            if abs(v) < 1e-9:
+                return f"both {verb} on the same line"
+            return f"green {verb}s {abs(v):.2f} s {'after' if v > 0 else 'before'} red"
+        self.pair_lbl.setText(
+            f"<b>Event {self.selected.event}</b>: red {d['red']:.2f} s, green {d['green']:.2f} s<br>"
+            f"{diff(d['start_diff'], 'start')}; {diff(d['end_diff'], 'end')}<br>"
+            f"both visible {d['overlap']:.2f} s, first start to last end <b>{d['total']:.2f} s</b>")
+
+    def update_solo(self):
+        """While a part of a red + green event is marked, show only its channel."""
+        ctrl = getattr(self.p, "ctrl", None)      # not there yet while the panel is being built
+        if ctrl is None:
+            return
+        ch = None
+        if self.pair_btn.isChecked():
+            ch = tr.PAIR[self.pair_first is not None]
+        elif self.mark_btn.isChecked() and self.replace is not None and self.partner(self.replace) is not None:
+            ch = self.replace.params.channel
+        if ctrl.solo != ch:
+            ctrl.solo = ch
+            self.p.schedule()
 
     def update_palette(self):
         """Choose the track colours that contrast best with the image as displayed now."""
@@ -435,6 +551,7 @@ class TrackTool(QtCore.QObject):
                       (self.bg_gap, bands), (self.bg_width, bands), (self.bg_lines, bands)):
             w.setEnabled(on)
             self._rows[w].setEnabled(on)
+        self.channel.setEnabled(not self.two_colour(self.selected))
 
     def params_changed(self, *_):
         self.update_enabled()
@@ -447,16 +564,28 @@ class TrackTool(QtCore.QObject):
             self.defaults = prm
             return
         # the selected track's settings also become the defaults for the next new track
-        self.defaults = tr.TrackParams(**vars(prm))
+        # (not the channel of a red + green event's part)
+        self.defaults = self.new_params(prm)
         t.params = prm
         t.label = self.label.currentText().strip() or "single"
+        if self.partner(t) is not None:
+            self.partner(t).label = t.label          # one event, one type
         self._analyse(t)
         self.changed()
 
+    def new_params(self, prm):
+        """Copy of the settings in the panel for a new single track. While a part of a red + green
+        event is selected, the channel is the last one used for single tracks."""
+        prm = tr.TrackParams(**vars(prm))
+        if self.two_colour(self.selected):
+            prm.channel = self.defaults.channel
+        return prm
+
     def apply_to_all(self):
-        prm = self.read_params()
+        prm = self.new_params(self.read_params())
         for t in self.tracks:
-            t.params = tr.TrackParams(**vars(prm))
+            ch = t.params.channel if self.two_colour(t) else prm.channel
+            t.params = tr.TrackParams(**dict(vars(prm), channel=ch))
             self._analyse(t)
         self.defaults = tr.TrackParams(**vars(prm))
         self.changed()
@@ -483,7 +612,7 @@ class TrackTool(QtCore.QObject):
         self.table.setRowCount(len(self.tracks))
         for i, t in enumerate(self.tracks):
             r = t.result
-            vals = [str(t.id), t.label]
+            vals = [self.name(t), t.label]
             if r is None:
                 vals += ["–"] * 4
             else:
@@ -495,6 +624,7 @@ class TrackTool(QtCore.QObject):
                 if j == 0:
                     it.setForeground(QtGui.QColor("black"))
                     it.setBackground(QtGui.QColor(self.color(t)))
+                    it.setToolTip(f"event {t.event}, track {t.id} in the CSV")
                 if j == 3 and r is not None and (r.censored_start or r.censored_end):
                     it.setToolTip("◂/▸: the track touches the start/end of the kymograph, "
                                   "so the real event may be longer")
@@ -504,10 +634,19 @@ class TrackTool(QtCore.QObject):
         else:
             self.table.clearSelection()
         self.table.blockSignals(False)
-        has = self.selected is not None
-        self.redo_btn.setEnabled(has)
-        self.del_btn.setEnabled(has)
-        self.settings_box.setTitle(f"Settings: track {self.selected.id}" if has else "Settings: new track")
+        self.update_buttons()
+
+    def update_buttons(self):
+        t = self.selected
+        self.redo_btn.setEnabled(t is not None)
+        self.del_btn.setEnabled(t is not None)
+        linked = self.partner(t) is not None
+        self.link_btn.setEnabled(t is not None and self.pair_first is None)
+        self.link_btn.setText("Unlink red and green" if linked else "Link red + green…")
+        self.link_btn.setToolTip("Make the two parts separate events again" if linked else
+                                 "Link the selected track with a track of the other colour: one event")
+        self.settings_box.setTitle(f"Settings: track {self.name(t)}" if t else "Settings: new track")
+        self.update_pair_label()
 
     def table_selected(self):
         rows = self.table.selectionModel().selectedRows()
@@ -525,9 +664,7 @@ class TrackTool(QtCore.QObject):
         if not from_table:
             self.fill_table()
         else:
-            self.redo_btn.setEnabled(t is not None)
-            self.del_btn.setEnabled(t is not None)
-            self.settings_box.setTitle(f"Settings: track {t.id}" if t else "Settings: new track")
+            self.update_buttons()
         warn = t.result.warnings if t is not None and t.result is not None else []
         base = self.status.text().split("\n⚠")[0]
         self.status.setText(base + ("\n⚠ " + "\n⚠ ".join(warn) if warn else ""))
@@ -538,29 +675,39 @@ class TrackTool(QtCore.QObject):
         t = self.selected
         if t is None:
             return
-        self.tracks.remove(t)
+        self.tracks.remove(t)            # the other part of a red + green event stays, as a single track
         self.renumber()
         self.selected = None
+        if t is self.pair_first:         # its green part was next: start again with red
+            self.pair_first = self.drawing = None
+            self.update_hint()
         self.show_params(self.defaults)
         self.changed()
 
     def renumber(self):
-        """Number the tracks 1, 2, 3 … in list order (closes the gap left by a deleted track)."""
-        for i, t in enumerate(self.tracks, 1):
-            t.id = i
+        """Number tracks and events 1, 2, 3 … in list order (closes the gap left by a deleted track)."""
+        tr.renumber(self.tracks)
 
     def redraw_selected(self):
         if self.selected is None:
             return
+        self.pair_btn.setChecked(False)
         self.replace = self.selected
         self.mark_btn.setChecked(True)
         self.update_hint()
 
     # ================================================================== marking
-    def set_marking(self, on):
-        if on and self.region_btn.isChecked():
-            self.region_btn.setChecked(False)
+    def marking(self):
+        return self.mark_btn.isChecked() or self.pair_btn.isChecked()
+
+    def set_pair_marking(self, on):
+        self.set_marking(on, self.mark_btn)
+
+    def set_marking(self, on, other=None):
+        """Marking switched on/off with one of the two buttons; `other` is the button to switch off."""
         if on:
+            self.region_btn.setChecked(False)
+            (other or self.pair_btn).setChecked(False)
             tb = self.p.canvas.nav_toolbar
             if tb.mode == "zoom rect":
                 tb.zoom()
@@ -572,11 +719,20 @@ class TrackTool(QtCore.QObject):
         self.update_hint()
 
     def update_hint(self):
-        if self.mark_btn.isChecked():
-            what = f"new path for track {self.replace.id}" if self.replace else "a new track"
+        self.update_solo()
+        self.update_buttons()
+        if self.marking():
+            what, esc = "a new track", "cancel"
+            if self.replace:
+                what = f"new path for track {self.name(self.replace)}"
+            elif self.pair_first is not None:
+                what = f"the <b style='color:#1a8f3c'>GREEN</b> part of event {self.pair_first.event}"
+                esc = "no green part (the red one stays as a single track)"
+            elif self.pair_btn.isChecked():
+                what = "the <b style='color:#d62728'>RED</b> part of a new event (green comes next)"
             self.hint.setText(f"Marking {what}: click points along the event (left → right in time). "
                               "<b>Enter</b>, double-click or right-click = finish · <b>Backspace</b> = "
-                              "remove last point · <b>Esc</b> = cancel. Scroll/pinch to zoom and drag to move "
+                              f"remove last point · <b>Esc</b> = {esc}. Scroll/pinch to zoom and drag to move "
                               "while marking.")
         else:
             self.hint.setText("Click a track on the kymograph (or in the list) to select it. "
@@ -588,10 +744,13 @@ class TrackTool(QtCore.QObject):
     def cancel_drawing(self, keep_button=False):
         self.drawing = None
         self.replace = None
-        if not keep_button and self.mark_btn.isChecked():
-            self.mark_btn.blockSignals(True)
-            self.mark_btn.setChecked(False)
-            self.mark_btn.blockSignals(False)
+        self.pair_first = None
+        for b in (self.mark_btn, self.pair_btn):
+            if not keep_button and b.isChecked():
+                b.blockSignals(True)
+                b.setChecked(False)
+                b.blockSignals(False)
+        self.update_enabled()
         self.update_hint()
         self.draw_overlay()
 
@@ -608,10 +767,20 @@ class TrackTool(QtCore.QObject):
             t.clicks = pts
         else:
             # a new track gets the settings shown in the panel
-            t = tr.Track(clicks=pts, params=self.read_params(),
-                         label=self.label.currentText().strip() or "single",
-                         id=max([x.id for x in self.tracks], default=0) + 1)
+            label = self.label.currentText().strip() or "single"
+            event = 0                    # 0 = an event of its own, numbered below
+            if self.pair_btn.isChecked():
+                prm = self.read_params()
+                prm.channel = tr.PAIR[self.pair_first is not None]
+                if self.pair_first is not None:
+                    event, label = self.pair_first.event, self.pair_first.label
+            else:
+                prm = self.new_params(self.read_params())
+            t = tr.Track(clicks=pts, params=prm, label=label, event=event)
             self.tracks.append(t)
+            self.renumber()
+            if self.pair_btn.isChecked():       # red done → green; green done → red of the next event
+                self.pair_first = t if self.pair_first is None else None
         self._analyse(t)
         self.drawing = None
         self.replace = None
@@ -625,8 +794,8 @@ class TrackTool(QtCore.QObject):
     # ================================================================== background region
     def set_region_marking(self, on):
         if on:
-            if self.mark_btn.isChecked():
-                self.mark_btn.setChecked(False)
+            self.mark_btn.setChecked(False)
+            self.pair_btn.setChecked(False)
             tb = self.p.canvas.nav_toolbar
             if tb.mode == "zoom rect":
                 tb.zoom()
@@ -720,7 +889,7 @@ class TrackTool(QtCore.QObject):
             if event.button == 1:
                 self._region_drag = (float(event.xdata), float(event.ydata))
             return
-        marking = self.mark_btn.isChecked()
+        marking = self.marking()
         if event.button == 3 and marking:
             self.finish()
         elif event.button == 1 and event.dblclick:
@@ -744,7 +913,7 @@ class TrackTool(QtCore.QObject):
         if p["moved"]:
             self.p.canvas.unsetCursor()
             self._history_timer.start()
-        elif self.mark_btn.isChecked():
+        elif self.marking():
             self.drawing = (self.drawing or []) + [list(p["data"])]
             self.draw_overlay()
         else:
@@ -806,7 +975,7 @@ class TrackTool(QtCore.QObject):
                 sy = (y1 - y0) / ax.bbox.height
                 self.set_view((x0 - dx * sx, x1 - dx * sx), (y0 - dy * sy, y1 - dy * sy))
                 return
-        if not (self.mark_btn.isChecked() and self.drawing and self._rubber is not None):
+        if not (self.marking() and self.drawing and self._rubber is not None):
             return
         if event.inaxes is not self.kymo_ax():
             return
@@ -903,9 +1072,11 @@ class TrackTool(QtCore.QObject):
             self.region_btn.setChecked(False)
         elif k == "t":
             self.mark_btn.toggle()
+        elif k == "e" and self.pair_btn.isEnabled():
+            self.pair_btn.toggle()
         elif k in ("h", "0"):
             self.full_view()
-        elif self.mark_btn.isChecked():
+        elif self.marking():
             if k == "enter":
                 self.finish()
             elif k == "backspace" and self.drawing:
@@ -919,6 +1090,7 @@ class TrackTool(QtCore.QObject):
                     self.draw_overlay()
                 else:
                     self.mark_btn.setChecked(False)
+                    self.pair_btn.setChecked(False)
         elif k in ("delete", "backspace") and self.selected is not None:
             self.delete_selected()
         elif k == "escape":
@@ -962,7 +1134,13 @@ class TrackTool(QtCore.QObject):
             if r is None:
                 continue
             col = self.color(t)
-            sel = t is self.selected
+            # while the green part is being marked, only the ends of the red part are shown (number,
+            # ◂), so its line does not cover the green signal
+            ends_only = t is self.pair_first
+            sel = t is self.selected and not ends_only
+            q = self.partner(t)
+            green = q is not None and t.params.channel == tr.PAIR[1]
+            lw = 1.6 if sel or (q is not None and q is self.selected) else 1.1
             y = np.where(np.isfinite(r.position_um), r.position_um, np.nan)
             if sel:
                 lo = r.lo * r.pixel_um
@@ -978,12 +1156,21 @@ class TrackTool(QtCore.QObject):
                                                  alpha=0.6, lw=0, hatch="///"))
                 cx, cy = zip(*t.clicks)
                 A += ax.plot(cx, cy, "x", color=col, ms=7, mew=2, path_effects=OUTLINE)
-            A += ax.plot(r.t, y, color=col, lw=1.6 if sel else 1.1, solid_capstyle="round",
-                         path_effects=[pe.Stroke(linewidth=(1.6 if sel else 1.1) + 2.2, foreground="black",
-                                                 alpha=0.85), pe.Normal()])
-            A.append(ax.text(r.t[0], y[np.isfinite(y)][0] if np.isfinite(y).any() else r.guide[0] * r.pixel_um,
-                             f"{t.id}", color="black", fontsize=8 if not sel else 9, fontweight="bold",
-                             ha="right", va="center", clip_on=True,
+            if ends_only:
+                A += ax.plot(r.t[-1], self.end_y(r, -1), "<", color=col, mec="black", ms=7)
+            else:
+                A += ax.plot(r.t, y, color=col, lw=lw, ls=(0, (4, 2.5)) if green else "-",
+                             solid_capstyle="round", dash_capstyle="butt",
+                             path_effects=[pe.Stroke(linewidth=lw + 2.2, foreground="black", alpha=0.85),
+                                           pe.Normal()])
+            if green and q.result is not None:      # connect the starts of the two parts
+                A += ax.plot([q.result.t[0], r.t[0]], [self.end_y(q.result, 0), self.end_y(r, 0)], ":",
+                             color=col, lw=1.2, path_effects=OUTLINE)
+            # number at the start; for a green part at the end, so 3R and 3G never cover each other
+            e = -1 if green else 0
+            A.append(ax.text(r.t[e], self.end_y(r, e),
+                             self.name(t), color="black", fontsize=8 if not sel else 9, fontweight="bold",
+                             ha="left" if green else "right", va="center", clip_on=True,
                              bbox=dict(boxstyle="round,pad=0.2", fc=col, ec="black" if not sel else "white",
                                        lw=0.8 if not sel else 1.5)))
         if self.bg_region is not None and self.show_lines.isChecked():
@@ -1007,6 +1194,12 @@ class TrackTool(QtCore.QObject):
         if draw:
             self.p.canvas.draw_idle()
 
+    @staticmethod
+    def end_y(r, e):
+        """Position (µm) of the first (e = 0) or last (e = -1) refined centre of a track."""
+        y = r.position_um[np.isfinite(r.position_um)]
+        return y[e] if len(y) else (r.guide[e] + 0.5) * r.pixel_um
+
     def plot_analysis(self):
         fig = self.afig
         fig.clear()
@@ -1019,12 +1212,20 @@ class TrackTool(QtCore.QObject):
             return
         r = t.result
         col = on_white(self.color(t))
+        if self.partner(t) is not None:       # parts of a red + green event: in their own colour
+            col = PART_COLOR.get(t.params.channel, col)
         ax1, ax2, ax3, ax4 = fig.subplots(1, 4, width_ratios=[1.4, 1.4, 1, 1])
         # position
         ax1.fill_between(r.t, r.lo * r.pixel_um, (r.hi + 1) * r.pixel_um, step="mid", color=col, alpha=0.25,
                          lw=0, label="range")
         ax1.plot(r.t, (r.guide + 0.5) * r.pixel_um, "--", color="#888", lw=0.8, label="clicked path")
         ax1.plot(r.t, r.position_um, color="k", lw=0.8, label="refined")
+        # the other colour of a red + green event, in the position, intensity and profile plots
+        q = self.partner(t)
+        q = q if q is not None and q.result is not None else None
+        if q is not None:
+            o, ocol = q.result, PART_COLOR.get(q.params.channel, "#555")
+            ax1.plot(o.t, o.position_um, color=ocol, lw=1, ls="--", label=f"{self.name(q)} refined")
         ax1.invert_yaxis()
         ax1.set_xlabel("Time (s)")
         ax1.set_ylabel("Position (µm)")
@@ -1032,10 +1233,13 @@ class TrackTool(QtCore.QObject):
         # intensity
         ax2.plot(r.t, r.intensity, color=col, lw=0.6, alpha=0.8, label="per line")
         if len(r.t) >= 11:
-            from scipy.ndimage import uniform_filter1d
             ax2.plot(r.t, uniform_filter1d(r.intensity, 11, mode="nearest"), color="k", lw=1,
                      label="mean of ±5 lines")
         ax2.plot(r.t, r.n_px * r.bg_per_px, ":", color="#888", lw=1, label="background in range")
+        if q is not None:
+            smooth = len(o.t) >= 11
+            ax2.plot(o.t, uniform_filter1d(o.intensity, 11, mode="nearest") if smooth else o.intensity,
+                     color=ocol, lw=1.2, ls="--", label=self.name(q) + (", mean of ±5 lines" if smooth else ""))
         ax2.axhline(0, color="#ccc", lw=0.6)
         ax2.set_xlabel("Time (s)")
         ax2.set_ylabel("Photons per line (bg-subtracted)")
@@ -1043,6 +1247,8 @@ class TrackTool(QtCore.QObject):
         # profile
         dum = r.profile_d * r.pixel_um
         ax3.step(dum, r.profile, where="mid", color=col)
+        if q is not None:
+            ax3.step(o.profile_d * o.pixel_um, o.profile, where="mid", color=ocol, ls="--", lw=1)
         ax3.axhline(r.profile_bg, color="#888", ls=":", lw=1)
         hw = np.mean(r.n_px) / 2 * r.pixel_um
         ax3.axvspan(-hw, hw, color=col, alpha=0.15)
@@ -1071,7 +1277,7 @@ class TrackTool(QtCore.QObject):
         ax4.set_xlabel("Lag τ (s)")
         ax4.set_ylabel("MSD (µm²)")
         cens = " · starts at kymograph start" * r.censored_start + " · ends at kymograph end" * r.censored_end
-        fig.suptitle(f"Track {t.id} ({t.label}), {t.params.channel}: {r.t[0] - r.line_s / 2:.2f}–"
+        fig.suptitle(f"Track {self.name(t)} ({t.label}), {t.params.channel}: {r.t[0] - r.line_s / 2:.2f}–"
                      f"{r.t[-1] + r.line_s / 2:.2f} s ({r.duration_s:.2f} s, {len(r.lines)} lines), "
                      f"mean I = {np.mean(r.intensity):.1f} photons/line{cens}", fontsize=9)
         for a in (ax1, ax2, ax3, ax4):

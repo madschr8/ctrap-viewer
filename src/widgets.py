@@ -227,6 +227,7 @@ class ImageControls(QtCore.QObject):
                  pbin_key="pbin", square_bin=False):
         super().__init__(parent)
         self.processed = {}
+        self.solo = None       # show only this channel for now (not a setting: never saved)
         self.square_bin = square_bin
         self.mode = QtWidgets.QComboBox()
         self.mode.addItems(["RGB composite", "Red", "Green", "Blue", "Sum of channels"])
@@ -374,6 +375,11 @@ class ImageControls(QtCore.QObject):
         if not self.processed:
             return None, None
         mode = self.mode.currentText()
+        if self.solo in self.processed:
+            v = self.ch_ctrl[self.solo].normalize(self.processed[self.solo])
+            if mode == "RGB composite":
+                return v[..., None] * np.array(CH_COLOR[self.solo], float), None
+            return v, self.cmap_name()
         if mode == "RGB composite":
             shape = next(iter(self.processed.values())).shape
             rgb = np.zeros(shape + (3,))

@@ -17,6 +17,9 @@ Tracks are stored next to the data as  <name>.tracks.json  (the .h5 is never cha
 only the clicks and the settings are stored, the results are recomputed when loaded.
 Next to it, <name>.tracks.csv holds the raw tracking per line (centre, Gaussian fit, range) and
 the settings, for analysis elsewhere (see notebooks/track_analysis_example.ipynb).
+
+A two-colour event (one molecule with a red and a green fluorophore) is two tracks, one per
+channel, with the same event number.
 """
 
 import json
@@ -32,6 +35,7 @@ REFINE = ["Gaussian fit", "Centroid", "None (use clicks)"]
 RANGE = ["Fixed width", "± k·σ of profile", "Threshold"]
 BACKGROUND = ["Local bands", "Marked region", "None"]
 LABELS = ["single", "condensate", "other"]
+PAIR = ("Red", "Green")           # channels of a two-colour event, in marking order
 
 FALLBACK_DIR = Path.home() / "C-Trap notes"
 FORMAT = "ctrap_viewer tracks 1"
@@ -66,16 +70,18 @@ class Track:
     params: TrackParams
     label: str = "single"
     id: int = 0
+    event: int = 0                # tracks with the same number belong to one event; 0 = not numbered yet
     result: object = field(default=None, repr=False, compare=False)
 
     def to_dict(self):
-        return {"id": self.id, "label": self.label, "clicks": [list(map(float, c)) for c in self.clicks],
+        return {"id": self.id, "event": self.event, "label": self.label, "clicks": [list(map(float, c)) for c in self.clicks],
                 "params": asdict(self.params)}
 
     @classmethod
     def from_dict(cls, d):
         return cls(clicks=[list(c) for c in d["clicks"]], params=TrackParams.from_dict(d.get("params", {})),
-                   label=d.get("label", "single"), id=int(d.get("id", 0)))
+                   label=d.get("label", "single"), id=int(d.get("id", 0)),
+                   event=int(d.get("event", 0)))
 
 
 @dataclass
@@ -126,6 +132,34 @@ class TrackResult:
     @property
     def refined_ok(self):
         return int(np.isfinite(self.centre).sum())
+
+
+# --------------------------------------------------------------------------- two-colour events
+def renumber(tracks):
+    """Number the tracks 1, 2, 3 … in list order, and the events in order of their first track.
+
+    Tracks sharing an event number keep sharing one; event 0 (new, unlinked or from a file saved
+    before events existed) becomes an event of its own."""
+    events = {}
+    for i, t in enumerate(tracks, 1):
+        t.id = i
+        t.event = events.setdefault(t.event if t.event > 0 else ("own", i), len(events) + 1)
+
+
+def partner(track, tracks):
+    """The other part of a two-colour event, or None."""
+    return next((t for t in tracks if t is not track and t.event == track.event and t.event > 0), None)
+
+
+def pair_times(red, green):
+    """Compare the two parts of an event (TrackResults); all in s, every line counts one line time.
+
+    start_diff / end_diff: green − red (positive = green starts / ends later)."""
+    dt = red.line_s
+    r0, r1 = int(red.lines[0]), int(red.lines[-1]) + 1
+    g0, g1 = int(green.lines[0]), int(green.lines[-1]) + 1
+    return dict(red=(r1 - r0) * dt, green=(g1 - g0) * dt, start_diff=(g0 - r0) * dt, end_diff=(g1 - r1) * dt,
+                overlap=max(min(r1, g1) - max(r0, g0), 0) * dt, total=(max(r1, g1) - min(r0, g0)) * dt)
 
 
 # --------------------------------------------------------------------------- geometry
@@ -548,7 +582,7 @@ CSV_HEAD = ["file", "kymograph", "track", "label", "line", "guide_px", "centre_p
             "fit_amplitude", "fit_sigma_px", "fit_baseline", "lo_px", "hi_px", "profile_sigma_px",
             "channel", "refine", "refine_px", "refine_lines", "range_mode", "half_width_um", "k_sigma",
             "threshold", "edge_lines", "bg_mode", "bg_gap_px", "bg_width_px", "bg_lines", "msd_fit_lags",
-            "bg_line_start", "bg_line_end", "bg_px_start", "bg_px_end", "kymo_done"]
+            "bg_line_start", "bg_line_end", "bg_px_start", "bg_px_end", "kymo_done", "event"]
 
 
 def csv_rows(file_name, kymo_name, tracks, bg_region=None, done=False):
@@ -557,7 +591,8 @@ def csv_rows(file_name, kymo_name, tracks, bg_region=None, done=False):
     Pixel p covers [p, p + 1) pixel sizes from the top of the kymograph (centre p + 0.5);
     lo_px … hi_px is inclusive; line is the index of the kymograph line (image column).
     bg_line_start … bg_px_end: the kymograph's marked background region (inclusive), if any.
-    kymo_done: 1 if event tracking of the kymograph was marked as done."""
+    kymo_done: 1 if event tracking of the kymograph was marked as done.
+    event: the event number; the red and green part of a two-colour event share it."""
     reg = ([int(v) for v in bg_region] if bg_region else [""] * 4) + [int(bool(done))]
     rows = []
     for t in tracks:
@@ -572,7 +607,7 @@ def csv_rows(file_name, kymo_name, tracks, bg_region=None, done=False):
             rows.append([file_name, kymo_name, t.id, t.label, int(r.lines[j]), _f(r.guide[j], "{:.5f}"),
                          _f(r.centre[j], "{:.5f}"),
                          _f(fit[j, 0]), _f(fit[j, 1]), _f(fit[j, 2]), int(r.lo[j]), int(r.hi[j]),
-                         _f(r.sigma_px)] + prm)
+                         _f(r.sigma_px)] + prm + [t.event])
     return rows
 
 
