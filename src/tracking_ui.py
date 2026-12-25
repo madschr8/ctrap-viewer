@@ -15,6 +15,7 @@ from scipy.ndimage import uniform_filter1d
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
+from matplotlib.text import Text
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 import kymo_io
@@ -71,6 +72,38 @@ def on_white(col):
     lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
     f = 0.55 if lum > 0.6 else 0.8 if lum > 0.4 else 1.0
     return (r * f, g * f, b * f)
+
+
+class TrackLabel(Text):
+    """The number of a track. It places itself every time it is drawn: beside the first (or, at_end,
+    last) visible point of the track; where there is no room beside it, above the line at the edge of
+    the plot. So it stays visible for tracks at the edge of the kymograph and in every zoom."""
+
+    def __init__(self, t, y, text, at_end=False, **kw):
+        super().__init__(t[0], y[0], text, ha="center", va="center", clip_on=True, **kw)
+        self.track_t, self.track_y, self.at_end = np.asarray(t), np.asarray(y), at_end
+        self.set_in_layout(False)
+
+    def draw(self, renderer):
+        ax = self.axes
+        (x0, x1), (y0, y1) = sorted(ax.get_xlim()), sorted(ax.get_ylim())
+        t, y = self.track_t, self.track_y
+        seen = np.flatnonzero((t >= x0) & (t <= x1) & (y >= y0) & (y <= y1))
+        if not len(seen):
+            return
+        i = seen[-1 if self.at_end else 0]
+        px, py = ax.transData.transform((t[i], y[i]))
+        pad = renderer.points_to_pixels(0.2 * self.get_fontsize() + 1)
+        ext = self.get_window_extent(renderer)
+        w, h, box = ext.width / 2 + pad, ext.height / 2 + pad, ax.bbox      # half the size of the label
+        cx, cy = px + (w if self.at_end else -w), py
+        if not box.x0 + w <= cx <= box.x1 - w:
+            cx = min(max(cx, box.x0 + w), box.x1 - w)
+            up = 1 if py + 3 * h <= box.y1 else -1       # above the line; below it at the top edge
+            cy = py + up * 2 * h
+        cy = min(max(cy, box.y0 + h), box.y1 - h)
+        self.set_position(ax.transData.inverted().transform((cx, cy)))
+        super().draw(renderer)
 
 
 class TrackTool(QtCore.QObject):
@@ -1247,12 +1280,11 @@ class TrackTool(QtCore.QObject):
                 A += ax.plot([q.result.t[0], r.t[0]], [self.end_y(q.result, 0), self.end_y(r, 0)], ":",
                              color=col, lw=1.2, path_effects=OUTLINE)
             # number at the start; for a green part at the end, so 3R and 3G never cover each other
-            e = -1 if green else 0
-            A.append(ax.text(r.t[e], self.end_y(r, e),
-                             self.name(t), color="black", fontsize=8 if not sel else 9, fontweight="bold",
-                             ha="left" if green else "right", va="center", clip_on=True,
-                             bbox=dict(boxstyle="round,pad=0.2", fc=col, ec="black" if not sel else "white",
-                                       lw=0.8 if not sel else 1.5)))
+            ypos = np.where(np.isfinite(r.position_um), r.position_um, (r.guide + 0.5) * r.pixel_um)
+            A.append(ax.add_artist(TrackLabel(
+                r.t, ypos, self.name(t), at_end=green, color="black", fontsize=8 if not sel else 9,
+                fontweight="bold", bbox=dict(boxstyle="round,pad=0.2", fc=col, ec="black" if not sel else "white",
+                                             lw=0.8 if not sel else 1.5))))
         if self.bg_region is not None and self.show_lines.isChecked():
             k = self.kymo
             l0, l1, p0, p1 = self.bg_region

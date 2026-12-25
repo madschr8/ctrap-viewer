@@ -518,7 +518,8 @@ brightest quarter of pixels (where the events are), whichever is lower. So on a 
 red or orange is used. Changing colormap or contrast can therefore change the colours. Every line
 and label also has a black outline, so it stays visible on light and dark parts of the image.
 The number of each track sits in a box of its colour at the start of the track (white border =
-selected).</p>
+selected). If there is no room, or the start is outside the zoomed view, it moves inside the plot,
+just above the line.</p>
 <p><b>✔ Done event tracking</b>: tick it when you have finished a kymograph. The file then shows
 ✔ in the file drop-down and the kymograph ✔ in the measurement list (✎ = the file has notes).
 It is saved in the .tracks.json and as kymo_done (1/0) in the .tracks.csv, so the notebook can
