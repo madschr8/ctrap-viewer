@@ -56,9 +56,10 @@ the window. The last opened file is reopened at start.
     tracking per line (centre, Gaussian fit, range lo…hi, settings) and `<name>.kymo.csv` with the
     photon counts and the display settings (a kymograph with tracks reopens with those settings).
     **Red + green events**: for one molecule with two fluorophores, *Mark red + green event* (or
-    **E**) lets you mark the red part and then the green part, each with only its own channel
-    shown. They are two tracks (3R and 3G) with the same `event` number in the CSV; the column
-    compares their durations, starts and ends. Existing tracks can be linked and unlinked.
+    **E**) lets you mark the event once; red and green are measured separately along the same
+    path and over the same lines, so their intensities can be compared over time. They are two
+    tracks (3R and 3G) with the same `event` number in the CSV. *Measure red + green* adds the
+    other colour to an existing track. Measuring and saving run in the background.
     Background per track: local bands next to the event, a *marked region* (one rectangle per
     kymograph over an empty part, its mean used for all lines), or none.
     `notebooks/track_analysis_example.ipynb` redraws the kymograph and recomputes intensity, background,
@@ -140,6 +141,7 @@ marker); all of them are listed.
 | `fd_models.py` | eWLC (Odijk) model and fit |
 | **Event tracking** | |
 | `tracking.py` | Event tracks: refinement, range, intensity, MSD, storage (`<name>.tracks.json`, `<name>.tracks.csv`) |
+| `background.py` | Threads for analysis and saving, so the window does not wait |
 | `tracking_ui.py` | Event-track column and analysis plots of the Kymograph tab |
 | **Helpers** | |
 | `notes.py` | Notes per file, stored as `<name>.notes.txt` next to the .h5 |

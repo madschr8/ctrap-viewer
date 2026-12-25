@@ -227,7 +227,7 @@ class ImageControls(QtCore.QObject):
                  pbin_key="pbin", square_bin=False):
         super().__init__(parent)
         self.processed = {}
-        self.solo = None       # show only this channel for now (not a setting: never saved)
+        self.only = None       # show just these channels, as RGB, for now (not a setting: never saved)
         self.square_bin = square_bin
         self.mode = QtWidgets.QComboBox()
         self.mode.addItems(["RGB composite", "Red", "Green", "Blue", "Sum of channels"])
@@ -370,22 +370,22 @@ class ImageControls(QtCore.QObject):
                 c._gamma = float(d[ch]["gamma"])
                 c.set_limits(d[ch]["min"], d[ch]["max"])
 
+    def shows(self, channels):
+        """True if the user's display is an RGB composite with these channels switched on."""
+        return (self.mode.currentText() == "RGB composite"
+                and all(self.ch_ctrl[c].isChecked() for c in channels))
+
     def current_image(self):
         """(image, cmap): RGB array with cmap None, or 0…1 array with a colormap name."""
         if not self.processed:
             return None, None
         mode = self.mode.currentText()
-        if self.solo in self.processed:
-            v = self.ch_ctrl[self.solo].normalize(self.processed[self.solo])
-            if mode == "RGB composite":
-                return v[..., None] * np.array(CH_COLOR[self.solo], float), None
-            return v, self.cmap_name()
-        if mode == "RGB composite":
+        if mode == "RGB composite" or self.only:
             shape = next(iter(self.processed.values())).shape
             rgb = np.zeros(shape + (3,))
             for ch, a in self.processed.items():
                 c = self.ch_ctrl[ch]
-                if c.isChecked():
+                if (ch in self.only) if self.only else c.isChecked():
                     rgb += c.normalize(a)[..., None] * np.array(CH_COLOR[ch])
             return np.clip(rgb, 0, 1), None
         if mode == "Sum of channels":

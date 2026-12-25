@@ -1,5 +1,6 @@
 """Kymograph tab: reconstructed kymograph with processing, contrast and a force/distance trace."""
 
+import matplotlib
 import numpy as np
 import tifffile
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
@@ -62,6 +63,7 @@ class KymoPanel(QtWidgets.QWidget):
         self.item = None
         self.kymo = None
         self._extent = None
+        self.shown = None                # the image as drawn (8-bit RGB)
 
         self._timer = QtCore.QTimer(self, singleShot=True, interval=25)
         self._timer.timeout.connect(self.redraw)
@@ -232,10 +234,14 @@ class KymoPanel(QtWidgets.QWidget):
             ax, axt = self.fig.subplots(1, 1), None
 
         extent = (t_start, t_end, x_end, 0)
-        ax.imshow(img, cmap=cmap, vmin=0, vmax=1, aspect="auto",
-                  interpolation="nearest", extent=extent)
+        # 8-bit RGB: twice as fast to draw (zoom, pan) as decimal numbers, and looks the same
+        if cmap is None:
+            self.shown = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
+        else:
+            self.shown = matplotlib.colormaps[cmap](np.clip(img, 0, 1), bytes=True)[..., :3]
+        ax.imshow(self.shown, aspect="auto", interpolation="nearest", extent=extent)
         ax.set_ylabel("Position (µm)")
-        ax.set_title(k.name + (f"  ({self.ctrl.solo} only while marking)" if self.ctrl.solo else ""))
+        ax.set_title(k.name + ("  (red + green while marking)" if self.ctrl.only else ""))
         if axt is None:
             ax.set_xlabel("Time (s)")
         else:

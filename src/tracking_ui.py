@@ -4,11 +4,10 @@ list them, edit their settings and plot position / intensity / profile / MSD of 
 The computations are in tracking.py; this file is only the user interface.
 """
 
-import sys
-import threading
+import copy
+import time
 from pathlib import Path
 
-import matplotlib
 import matplotlib.colors as mcolors
 import matplotlib.patheffects as pe
 import numpy as np
@@ -20,6 +19,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 import kymo_io
 import tracking as tr
+from background import Worker
 from widgets import info_button, with_info
 
 # Track colours: vivid, mutually distinct candidates. For every image shown, the ones that
@@ -77,7 +77,6 @@ class TrackTool(QtCore.QObject):
     """Owns the tracks of the kymograph shown in a KymoPanel.
 
     panel.kymo_ax() must return the kymograph axes, panel.kymo the Kymo, panel.canvas the canvas."""
-    kymo_written = QtCore.pyqtSignal(str)       # from the writer thread: message for the status line
     done_changed = QtCore.pyqtSignal(str)       # .h5 path whose "done" mark changed (file browser updates)
 
     def __init__(self, panel):
@@ -93,7 +92,6 @@ class TrackTool(QtCore.QObject):
         self._region_drag = None     # (t, x) where the drag of a new background region started
         self._region_rect = None
         self.replace = None          # track whose path is being redrawn
-        self.pair_first = None       # red part of the two-colour event whose green part is next
         self.defaults = tr.TrackParams()
         self._artists = []
         self._rubber = None
@@ -103,20 +101,30 @@ class TrackTool(QtCore.QObject):
         self._pan = None             # mouse press on the kymograph: click or start of a drag
         self._history_timer = QtCore.QTimer(self, singleShot=True, interval=400)
         self._history_timer.timeout.connect(lambda: self.p.canvas.nav_toolbar.push_current())
-        # the CSV (all lines of all tracks) is written shortly after the last change, not on every
-        # Shift+scroll step
-        self._csv_pending = None
-        self._csv_timer = QtCore.QTimer(self, singleShot=True, interval=1000)
-        self._csv_timer.timeout.connect(self.write_csv)
-        # the kymograph CSV (photon counts + display settings): written in a thread when the
-        # kymograph has tracks and the display settings differ from the saved ones
+        # Slow work runs in two threads, so the window never waits for it:
+        #   analyser: refinement, range, intensity and MSD of tracks (tr.analyse)
+        #   writer:   .tracks.json (right after every change), .tracks.csv (when the tracks are
+        #             analysed, ~1.5 s after the last change) and .kymo.csv
+        self.analyser = Worker(self)
+        self.analyser.done.connect(self.analysed)
+        self.writer = Worker(self)
+        self.writer.done.connect(self.written)
+        self._csv_due = False           # the CSV on disk is behind the tracks
+        self._done_changed = set()      # paths whose "done" mark must be shown once it is saved
+        self._message, self._kymo_message = "", ""
+        self._refresh_timer = QtCore.QTimer(self, singleShot=True, interval=40)
+        self._refresh_timer.timeout.connect(self.refresh)
+        self._plot_timer = QtCore.QTimer(self, singleShot=True)
+        self._plot_timer.timeout.connect(self.plot_when_idle)
+        self._last_input = 0.0          # time of the last mouse / key action on the kymograph
+        # the kymograph CSV (photon counts + display settings): written when the kymograph has
+        # tracks and the display settings differ from the saved ones
         self._kymo_timer = QtCore.QTimer(self, singleShot=True, interval=2000)
         self._kymo_timer.timeout.connect(self.sync_kymo_csv)
-        self._kymo_thread = None
         self._kymo_saved = {}           # path -> header last written / read
         self._n_kymos = 1
-        self.kymo_written.connect(lambda msg: self.status.setText(self.status.text().split("\n🖼")[0]
-                                                                  + "\n🖼 " + msg))
+        self._marks, self._marks_bg = [], None      # clicked points + rubber band, drawn over a saved picture
+        self._table_rows = []
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.flush)
 
         self.build_panel()
@@ -128,6 +136,7 @@ class TrackTool(QtCore.QObject):
         c.mpl_connect("motion_notify_event", self.on_motion)
         c.mpl_connect("key_press_event", self.on_key)
         c.mpl_connect("scroll_event", self.on_scroll)
+        c.mpl_connect("draw_event", self.on_draw)
         c.installEventFilter(self)     # trackpad / wheel zoom and pinch (see eventFilter)
 
     # ================================================================== widgets
@@ -142,7 +151,7 @@ class TrackTool(QtCore.QObject):
         v.addWidget(with_info(self.mark_btn, "tracks"))
         self.pair_btn = QtWidgets.QPushButton("✎  Mark red + green event  (E)")
         self.pair_btn.setCheckable(True)
-        self.pair_btn.setToolTip("Mark the red part of an event, then its green part: two tracks, one event")
+        self.pair_btn.setToolTip("Click along an event once: red and green are measured separately over the same time")
         self.pair_btn.setStyleSheet(self.mark_btn.styleSheet())
         self.pair_btn.toggled.connect(self.set_pair_marking)
         v.addWidget(with_info(self.pair_btn, "track_pair"))
@@ -185,7 +194,8 @@ class TrackTool(QtCore.QObject):
         self.redo_btn.setToolTip("Click a new path for the selected track (its settings are kept)")
         self.redo_btn.clicked.connect(self.redraw_selected)
         self.del_btn = QtWidgets.QPushButton("Delete")
-        self.del_btn.setToolTip("Delete the selected track (Delete key on the plot)")
+        self.del_btn.setToolTip("Delete the selected track, or both colours of a red + green event "
+                                "(Delete key on the plot)")
         self.del_btn.clicked.connect(self.delete_selected)
         exp = QtWidgets.QPushButton("Show CSV")
         exp.setToolTip("Show the automatically saved <file>.tracks.csv in Finder")
@@ -196,8 +206,8 @@ class TrackTool(QtCore.QObject):
         v.addLayout(row)
 
         row = QtWidgets.QHBoxLayout()
-        self.link_btn = QtWidgets.QPushButton("Link…")
-        self.link_btn.clicked.connect(self.link_clicked)
+        self.link_btn = QtWidgets.QPushButton("Measure red + green")
+        self.link_btn.clicked.connect(self.split_clicked)
         row.addWidget(self.link_btn)
         row.addWidget(info_button("track_pair"))
         row.addStretch()
@@ -338,8 +348,12 @@ class TrackTool(QtCore.QObject):
             self.kymo = kymo
             return
         self.cancel_drawing()
-        self.flush()                     # finish the CSVs of the previous kymograph
+        self.flush(wait=False)           # the previous kymograph is saved in the background …
+        self.analyser.clear()
+        if self.writer.pending(lambda key: key[1] == str(path)):
+            self.writer.wait()           # … unless this one is in the same file, which is read below
         self.path, self.kymo = path, kymo
+        self._kymo_message = ""
         try:
             self._n_kymos = len(kymo_io.list_kymos(path))
         except Exception:
@@ -370,23 +384,60 @@ class TrackTool(QtCore.QObject):
         self.update_region_label()
         for t in self.tracks:
             self._analyse(t)
-        if self.tracks and src and not tr.csv_path(src).is_file():
-            self.schedule_csv(src)       # tracks saved before the CSV existed
+        self._csv_due = bool(self.tracks and src and not tr.csv_path(src).is_file())   # from before the CSV
         if self.tracks:
             self._kymo_timer.start()     # write the kymograph CSV if missing or out of date
         self.selected = None
         self._loading = False
         self.show_params(self.defaults)
         self.fill_table()
-        self.plot_analysis()
-        self.status.setText(msg)
+        self.plot_later()
+        self.show_status(msg)
 
     def _analyse(self, t):
-        try:
-            tr.analyse(self.kymo, t, self.bg_region)
-        except Exception as e:          # keep the track; show why it could not be measured
-            t.result = None
-            self.status.setText(f"Track {self.name(t)}: {e}")
+        """Analyse a track in the background; analysed() gets the result. The old result stays on
+        screen until then."""
+        t.version = getattr(t, "version", 0) + 1
+        t.busy = True
+        version, kymo, job, region = t.version, self.kymo, self.snapshot(t), self.bg_region
+        # the selected track first
+        self.analyser.submit(t, lambda: (version, tr.analyse(kymo, job, region)),
+                             prio=0 if t is self.selected else 1, max_delay=0)
+
+    def analysed(self, t, res, err):
+        if t not in self.tracks:
+            return
+        if err is not None:              # keep the track; show why it could not be measured
+            t.result, t.busy = None, False
+            self.show_status(f"Track {self.name(t)}: {err}")
+        elif res[0] == t.version:        # otherwise it changed meanwhile and a newer job is waiting
+            t.result, t.busy = res[1], False
+        self._refresh_timer.start()
+
+    def refresh(self):
+        """New results: update everything that shows them, and write the CSV once all are there."""
+        self.fill_table()
+        self.draw_overlay()
+        self.show_status()
+        self.plot_later()
+        self.schedule_csv()
+
+    @staticmethod
+    def snapshot(t):
+        """A copy of a track that a thread can use while the original is edited."""
+        c = copy.copy(t)
+        c.clicks, c.params = [list(p) for p in t.clicks], tr.TrackParams(**vars(t.params))
+        if getattr(t, "busy", False):
+            c.result = None
+        return c
+
+    def show_status(self, message=None):
+        """Status line: the message (None = keep), warnings of the selected track, kymograph CSV."""
+        if message is not None:
+            self._message = message
+        r = self.selected.result if self.selected is not None else None
+        warn = ["⚠ " + w for w in r.warnings] if r is not None else []
+        self.status.setText("\n".join(x for x in [self._message, *warn, self._kymo_message] if x))
 
     def kymo_ax(self):
         return self.p.kymo_ax()
@@ -399,111 +450,83 @@ class TrackTool(QtCore.QObject):
         return None if t is None else tr.partner(t, self.tracks)
 
     def two_colour(self, t):
-        """True if t is (or is about to become) a part of a red + green event: its channel is fixed."""
-        return t is not None and (t is self.pair_first or self.partner(t) is not None)
+        """True if t is a part of a red + green event: its channel is fixed."""
+        return self.partner(t) is not None
 
     def name(self, t):
         """The number shown for a track: 3, or 3R / 3G for the parts of a two-colour event."""
         return f"{t.event}{t.params.channel[:1] if self.partner(t) is not None else ''}"
 
-    def parts(self, t):
-        """(red, green) of the two-colour event t belongs to, or None if it is not one / not measured."""
+    def event_tracks(self, t):
+        """The track, or both parts (red, green) of its event."""
         q = self.partner(t)
-        if q is None or t.result is None or q.result is None:
-            return None
-        return (t, q) if t.params.channel == tr.PAIR[0] else (q, t)
+        return [t] if q is None else sorted((t, q), key=lambda x: x.params.channel != tr.PAIR[0])
 
-    def link_clicked(self):
-        """Selected track is part of a pair: unlink. Otherwise: menu of the tracks it can be linked with."""
+    def split_clicked(self):
+        """Single track: measure red and green separately. Red + green event: keep the selected colour."""
         t = self.selected
         if t is None:
             return
-        if self.partner(t) is not None:
-            t.event = 0
-            self.renumber()
-            self.reselect()
-            return
-        menu = QtWidgets.QMenu(self.link_btn)
-        cand = self.link_candidates(t)
-        for q in cand:
-            r = q.result
-            menu.addAction(f"Link with track {self.name(q)}  ({q.params.channel}, {r.t[0]:.1f}–{r.t[-1]:.1f} s)",
-                           lambda q=q: self.link(t, q))
-        if not cand:
-            menu.addAction("No track to link with: one must have channel Red and the other Green"
-                           ).setEnabled(False)
-        menu.exec_(self.link_btn.mapToGlobal(QtCore.QPoint(0, self.link_btn.height())))
-
-    def link_candidates(self, t):
-        """Unlinked tracks of the other colour, nearest in time first (at most 12)."""
-        if t.result is None or t.params.channel not in tr.PAIR:
-            return []
-        other = tr.PAIR[1 - tr.PAIR.index(t.params.channel)]
-        a = t.result
-        gap = lambda q: (max(q.result.t[0] - a.t[-1], a.t[0] - q.result.t[-1], 0),
-                         abs(q.result.t[0] - a.t[0]))
-        return sorted((q for q in self.tracks if q is not t and q.result is not None
-                       and q.params.channel == other and self.partner(q) is None), key=gap)[:12]
-
-    def link(self, t, q):
-        q.event = t.event
-        q.label = t.label
+        q = self.partner(t)
+        if q is not None:
+            self.tracks.remove(q)
+        else:
+            if t.params.channel not in tr.PAIR:          # Sum / Blue: becomes the red part
+                t.params = tr.TrackParams(**dict(vars(t.params), channel=tr.PAIR[0]))
+                t.result = None
+                self._analyse(t)
+            q = self.snapshot(t)
+            q.params.channel = tr.PAIR[1 - tr.PAIR.index(t.params.channel)]
+            q.result = None
+            i = self.tracks.index(t)
+            self.tracks.insert(i + 1 if t.params.channel == tr.PAIR[0] else i, q)
+            self._analyse(q)
         self.renumber()
-        self.reselect()
-
-    def reselect(self):
-        """Save and redraw after (un)linking; the selected track's channel box may be (un)locked."""
-        self.update_enabled()
+        self._loading = True
+        self.show_params(t.params, t.label)
+        self._loading = False
         self.changed()
 
     def update_pair_label(self):
-        p = self.parts(self.selected) if self.selected is not None else None
-        self.pair_lbl.setVisible(p is not None)
-        if p is None:
+        """Mean intensity of the two colours of the selected event."""
+        p = self.event_tracks(self.selected) if self.selected is not None else []
+        show = len(p) == 2 and all(x.result is not None for x in p)
+        self.pair_lbl.setVisible(show)
+        if not show:
             return
-        d = tr.pair_times(p[0].result, p[1].result)
-
-        def diff(v, verb):
-            if abs(v) < 1e-9:
-                return f"both {verb} on the same line"
-            return f"green {verb}s {abs(v):.2f} s {'after' if v > 0 else 'before'} red"
+        r, g = (x.result for x in p)
+        same = r.lines[0] == g.lines[0] and r.lines[-1] == g.lines[-1]
         self.pair_lbl.setText(
-            f"<b>Event {self.selected.event}</b>: red {d['red']:.2f} s, green {d['green']:.2f} s<br>"
-            f"{diff(d['start_diff'], 'start')}; {diff(d['end_diff'], 'end')}<br>"
-            f"both visible {d['overlap']:.2f} s, first start to last end <b>{d['total']:.2f} s</b>")
+            f"<b>Event {self.selected.event}</b>, mean intensity (photons/line): "
+            f"<span style='color:{PART_COLOR['Red']}'>red <b>{np.mean(r.intensity):.1f}</b></span>, "
+            f"<span style='color:{PART_COLOR['Green']}'>green <b>{np.mean(g.intensity):.1f}</b></span>"
+            + ("" if same else "<br>⚠ The two colours cover different times. <i>Redraw path</i> gives "
+                               "both the same path and time window."))
 
-    def update_solo(self):
-        """While a part of a red + green event is marked, show only its channel."""
+    def update_only(self):
+        """While a red + green event is marked, make sure the kymograph shows both colours."""
         ctrl = getattr(self.p, "ctrl", None)      # not there yet while the panel is being built
         if ctrl is None:
             return
-        ch = None
-        if self.pair_btn.isChecked():
-            ch = tr.PAIR[self.pair_first is not None]
-        elif self.mark_btn.isChecked() and self.replace is not None and self.partner(self.replace) is not None:
-            ch = self.replace.params.channel
-        if ctrl.solo != ch:
-            ctrl.solo = ch
+        pair = self.pair_btn.isChecked() or (self.mark_btn.isChecked() and self.replace is not None
+                                             and self.two_colour(self.replace))
+        only = tr.PAIR if pair and not ctrl.shows(tr.PAIR) else None
+        if ctrl.only != only:
+            ctrl.only = only
             self.p.schedule()
 
     def update_palette(self):
         """Choose the track colours that contrast best with the image as displayed now."""
-        try:
-            img, cmap = self.p.ctrl.current_image()
-        except Exception:
-            img = None
-        if img is None:
+        if self.p.shown is None:
             return
-        img = np.asarray(img)
-        flat = img.reshape(-1, 3) if cmap is None else img.reshape(-1)
+        flat = self.p.shown.reshape(-1, 3)              # 8-bit RGB as drawn
         if len(flat) > 20000:
-            flat = flat[np.random.default_rng(0).choice(len(flat), 20000, replace=False)]
-        rgb = np.clip(flat, 0, 1) if cmap is None else matplotlib.colormaps[cmap](np.clip(flat, 0, 1))[:, :3]
-        pal = contrast_palette(rgb)
+            flat = flat[np.random.default_rng(0).integers(0, len(flat), 20000)]
+        pal = contrast_palette(flat / 255)
         if pal != self.palette:
             self.palette = pal
             self.fill_table()
-            self.plot_analysis()
+            self.plot_later()
 
     # ================================================================== settings
     def show_params(self, prm, label=None):
@@ -566,11 +589,12 @@ class TrackTool(QtCore.QObject):
         # the selected track's settings also become the defaults for the next new track
         # (not the channel of a red + green event's part)
         self.defaults = self.new_params(prm)
-        t.params = prm
-        t.label = self.label.currentText().strip() or "single"
-        if self.partner(t) is not None:
-            self.partner(t).label = t.label          # one event, one type
-        self._analyse(t)
+        for x in self.event_tracks(t):         # both colours of an event are measured the same way
+            new = tr.TrackParams(**dict(vars(prm), channel=prm.channel if x is t else x.params.channel))
+            x.label = self.label.currentText().strip() or "single"
+            if new != x.params:
+                x.params = new
+                self._analyse(x)
         self.changed()
 
     def new_params(self, prm):
@@ -591,48 +615,111 @@ class TrackTool(QtCore.QObject):
         self.changed()
 
     # ================================================================== track list
-    def changed(self, save=True):
-        """Tracks or their settings changed: save, update table, overlay and analysis plots."""
-        if save and self.path and self.kymo:
-            try:
-                p = tr.save(self.path, self.kymo.name, self.tracks, self.bg_region, self.done)
-                self.schedule_csv(p)
-                self.status.setText(f"Saved ✓  {p.name}" + (f"  ({p.parent})" if p and "C-Trap notes" in str(p) else "")
-                                    if p else "No tracks (file removed)")
-            except OSError as e:
-                self.status.setText(f"Could not save tracks: {e}")
-        if self.selected is not None and self.selected.result is not None and self.selected.result.warnings:
-            self.status.setText(self.status.text() + "\n⚠ " + "\n⚠ ".join(self.selected.result.warnings))
+    def changed(self):
+        """Tracks or their settings changed: save (in the background) and update what is on screen."""
+        if self.path and self.kymo:
+            self.save()
         self.fill_table()
-        self.draw_overlay()
-        self.plot_analysis()
+        if not any(t.busy and t.result is not None for t in self.tracks if hasattr(t, "busy")):
+            self.draw_overlay()          # otherwise refresh() draws the new results in a moment
+        self.show_status()
+        self.plot_later()
+
+    def save(self):
+        """The clicks and settings are saved right away, the CSV when the results are there."""
+        path, name, region, done = self.path, self.kymo.name, self.bg_region, self.done
+        tracks = [self.snapshot(t) for t in self.tracks]
+        self.show_status("Saving…")
+        self.writer.submit(("json", str(path), name), lambda: tr.save(path, name, tracks, region, done), retry=5)
+        self._csv_due = True
+        self.schedule_csv()
+
+    def schedule_csv(self, now=False):
+        """Write the CSV if it is behind and every track has its result (now: also without; the missing
+        results are then computed by the writer)."""
+        if not self._csv_due or self.kymo is None or (
+                not now and any(getattr(t, "busy", False) for t in self.tracks)):
+            return
+        self._csv_due = False
+        path, kymo, region, done = self.path, self.kymo, self.bg_region, self.done
+        tracks, others = [self.snapshot(t) for t in self.tracks], self._n_kymos > 1
+
+        def work():
+            for t in tracks:
+                if t.result is None:
+                    try:
+                        tr.analyse(kymo, t, region)
+                    except Exception:            # cannot be measured (shown in the status line): no rows
+                        pass
+            j = tr._find(path)
+            if j is None and tracks:
+                raise OSError(f"{Path(path).name}: the tracks are not saved yet")
+            return tr.save_csv(j, path, kymo.name, tracks, region, done, others)
+        self.writer.submit(("csv", str(path), kymo.name), work, delay=1.5, prio=1, retry=5)
+        self._kymo_timer.start()
+
+    def written(self, key, res, err):
+        """A save finished (signal from the writer thread)."""
+        kind, path, name = key
+        if kind == "json" and err is None and path in self._done_changed:
+            self._done_changed.discard(path)
+            self.done_changed.emit(path)
+        if self.kymo is None or (path, name) != (str(self.path), self.kymo.name):
+            if err is not None:
+                self.show_status(f"⚠ Could not save {Path(path).name} ({kind}): {err}")
+            return
+        if kind == "kymo":
+            if err is not None:
+                self._kymo_message = f"⚠ Could not write the kymograph CSV: {err}"
+            elif res:
+                self._kymo_message = f"🖼 Kymograph + display settings saved: {res}"
+            self.show_status()
+        elif err is not None:
+            self.show_status(f"⚠ Could not save the {'tracks' if kind == 'json' else 'CSV'} "
+                             f"(trying again): {err}")
+        elif res is None:
+            self.show_status("No tracks (file removed)")
+        else:
+            where = f"  ({res.parent})" if "C-Trap notes" in str(res) else ""
+            self.show_status(f"Saved ✓  {res.name}{where}")
 
     def fill_table(self):
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(self.tracks))
-        for i, t in enumerate(self.tracks):
+        """Show the tracks; only the rows that changed are filled again."""
+        rows = []
+        for t in self.tracks:
             r = t.result
             vals = [self.name(t), t.label]
             if r is None:
-                vals += ["–"] * 4
+                vals += ["…" if getattr(t, "busy", False) else "–"] * 4
             else:
                 cens = ("◂" if r.censored_start else "") + ("▸" if r.censored_end else "")
                 vals += [f"{r.t[0] - r.line_s / 2:.2f}", f"{r.duration_s:.2f}{cens}",
                          f"{np.mean(r.intensity):.1f}", "–" if not np.isfinite(r.D) else f"{r.D:.3g}"]
+            rows.append((vals, self.color(t), t.event, t.id))
+        self.table.blockSignals(True)
+        self.table.setUpdatesEnabled(False)
+        self.table.setRowCount(len(rows))
+        old = self._table_rows
+        for i, row in enumerate(rows):
+            if i < len(old) and old[i] == row:
+                continue
+            vals, col, event, tid = row
             for j, s in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(s)
                 if j == 0:
                     it.setForeground(QtGui.QColor("black"))
-                    it.setBackground(QtGui.QColor(self.color(t)))
-                    it.setToolTip(f"event {t.event}, track {t.id} in the CSV")
-                if j == 3 and r is not None and (r.censored_start or r.censored_end):
+                    it.setBackground(QtGui.QColor(col))
+                    it.setToolTip(f"event {event}, track {tid} in the CSV")
+                if j == 3 and ("◂" in s or "▸" in s):
                     it.setToolTip("◂/▸: the track touches the start/end of the kymograph, "
                                   "so the real event may be longer")
                 self.table.setItem(i, j, it)
+        self._table_rows = rows
         if self.selected in self.tracks:
             self.table.selectRow(self.tracks.index(self.selected))
         else:
             self.table.clearSelection()
+        self.table.setUpdatesEnabled(True)
         self.table.blockSignals(False)
         self.update_buttons()
 
@@ -641,11 +728,12 @@ class TrackTool(QtCore.QObject):
         self.redo_btn.setEnabled(t is not None)
         self.del_btn.setEnabled(t is not None)
         linked = self.partner(t) is not None
-        self.link_btn.setEnabled(t is not None and self.pair_first is None)
-        self.link_btn.setText("Unlink red and green" if linked else "Link red + green…")
-        self.link_btn.setToolTip("Make the two parts separate events again" if linked else
-                                 "Link the selected track with a track of the other colour: one event")
-        self.settings_box.setTitle(f"Settings: track {self.name(t)}" if t else "Settings: new track")
+        self.link_btn.setEnabled(t is not None and self.pair_btn.isEnabled())
+        self.link_btn.setText(f"Keep only {t.params.channel.lower()}" if linked else "Measure red + green")
+        self.link_btn.setToolTip("Remove the other colour of this event" if linked else
+                                 "Measure this track in red and in green separately (same path and time)")
+        self.settings_box.setTitle((f"Settings: event {t.event} (red and green)" if linked else
+                                    f"Settings: track {self.name(t)}") if t else "Settings: new track")
         self.update_pair_label()
 
     def table_selected(self):
@@ -665,22 +753,18 @@ class TrackTool(QtCore.QObject):
             self.fill_table()
         else:
             self.update_buttons()
-        warn = t.result.warnings if t is not None and t.result is not None else []
-        base = self.status.text().split("\n⚠")[0]
-        self.status.setText(base + ("\n⚠ " + "\n⚠ ".join(warn) if warn else ""))
+        self.show_status()
         self.draw_overlay()
-        self.plot_analysis()
+        self.plot_later()
 
     def delete_selected(self):
         t = self.selected
         if t is None:
             return
-        self.tracks.remove(t)            # the other part of a red + green event stays, as a single track
+        for x in self.event_tracks(t):
+            self.tracks.remove(x)
         self.renumber()
         self.selected = None
-        if t is self.pair_first:         # its green part was next: start again with red
-            self.pair_first = self.drawing = None
-            self.update_hint()
         self.show_params(self.defaults)
         self.changed()
 
@@ -719,20 +803,18 @@ class TrackTool(QtCore.QObject):
         self.update_hint()
 
     def update_hint(self):
-        self.update_solo()
+        self.update_only()
         self.update_buttons()
         if self.marking():
-            what, esc = "a new track", "cancel"
+            both = " (<b style='color:#d62728'>red</b> + <b style='color:#1a8f3c'>green</b>)"
+            what = "a new event" + both if self.pair_btn.isChecked() else "a new track"
             if self.replace:
                 what = f"new path for track {self.name(self.replace)}"
-            elif self.pair_first is not None:
-                what = f"the <b style='color:#1a8f3c'>GREEN</b> part of event {self.pair_first.event}"
-                esc = "no green part (the red one stays as a single track)"
-            elif self.pair_btn.isChecked():
-                what = "the <b style='color:#d62728'>RED</b> part of a new event (green comes next)"
+                if self.two_colour(self.replace):
+                    what = f"new path for event {self.replace.event}" + both
             self.hint.setText(f"Marking {what}: click points along the event (left → right in time). "
                               "<b>Enter</b>, double-click or right-click = finish · <b>Backspace</b> = "
-                              f"remove last point · <b>Esc</b> = {esc}. Scroll/pinch to zoom and drag to move "
+                              "remove last point · <b>Esc</b> = cancel. Scroll/pinch to zoom and drag to move "
                               "while marking.")
         else:
             self.hint.setText("Click a track on the kymograph (or in the list) to select it. "
@@ -744,7 +826,6 @@ class TrackTool(QtCore.QObject):
     def cancel_drawing(self, keep_button=False):
         self.drawing = None
         self.replace = None
-        self.pair_first = None
         for b in (self.mark_btn, self.pair_btn):
             if not keep_button and b.isChecked():
                 b.blockSignals(True)
@@ -759,32 +840,32 @@ class TrackTool(QtCore.QObject):
         if not pts:
             return
         if len(pts) < 2:
-            self.status.setText("A track needs at least two points (start and end).")
+            self.show_status("A track needs at least two points (start and end).")
             return
         pts = sorted(pts, key=lambda c: c[0])
         if self.replace is not None:
+            new = self.event_tracks(self.replace)        # both colours get the new path
             t = self.replace
-            t.clicks = pts
+            for x in new:
+                x.clicks = [list(p) for p in pts]
+                x.result = None                          # shown as the clicked path until it is measured
         else:
-            # a new track gets the settings shown in the panel
+            # a new track gets the settings shown in the panel; a red + green event is two tracks with
+            # the same clicks, so both colours cover exactly the same lines
             label = self.label.currentText().strip() or "single"
-            event = 0                    # 0 = an event of its own, numbered below
-            if self.pair_btn.isChecked():
-                prm = self.read_params()
-                prm.channel = tr.PAIR[self.pair_first is not None]
-                if self.pair_first is not None:
-                    event, label = self.pair_first.event, self.pair_first.label
-            else:
-                prm = self.new_params(self.read_params())
-            t = tr.Track(clicks=pts, params=prm, label=label, event=event)
-            self.tracks.append(t)
+            prm = self.new_params(self.read_params())
+            chans = tr.PAIR if self.pair_btn.isChecked() else [prm.channel]
+            event = max((x.event for x in self.tracks), default=0) + 1
+            new = [tr.Track(clicks=[list(p) for p in pts], params=tr.TrackParams(**dict(vars(prm), channel=ch)),
+                            label=label, event=event) for ch in chans]
+            self.tracks += new
             self.renumber()
-            if self.pair_btn.isChecked():       # red done → green; green done → red of the next event
-                self.pair_first = t if self.pair_first is None else None
-        self._analyse(t)
+            t = new[0]
         self.drawing = None
         self.replace = None
         self.selected = t
+        for x in new:
+            self._analyse(x)
         self._loading = True
         self.show_params(t.params, t.label)
         self._loading = False
@@ -828,7 +909,7 @@ class TrackTool(QtCore.QObject):
         p0, p1 = int(max(np.ceil(pa), 0)), int(min(np.floor(pb), k.num_pixels - 1))
         self.region_btn.setChecked(False)
         if l1 < l0 or p1 < p0:
-            self.status.setText("The background region must contain at least one pixel of one line: "
+            self.show_status("The background region must contain at least one pixel of one line: "
                                 "drag a larger rectangle.")
             self.draw_overlay()
             return
@@ -855,7 +936,7 @@ class TrackTool(QtCore.QObject):
         self.update_enabled()
         self.changed()
         if self.bg_region is None:
-            self.status.setText(self.status.text() + "\nNo region marked yet: press ▭ Mark region.")
+            self.show_status("No region marked yet: press ▭ Mark region.")
 
     def update_region_label(self):
         has = self.bg_region is not None and self.kymo is not None
@@ -866,7 +947,7 @@ class TrackTool(QtCore.QObject):
         k = self.kymo
         l0, l1, p0, p1 = self.bg_region
         ch = (self.selected.params.channel if self.selected else self.channel.currentText()) or self.defaults.channel
-        b, sem = tr.region_background(tr.channel_image(k, ch), self.bg_region)
+        b, sem = tr.region_background(k, ch, self.bg_region)
         t0 = tr.kymo_time_origin(k)
         self.region_lbl.setText(
             f"{t0 + l0 * k.line_time_s:.1f}–{t0 + (l1 + 1) * k.line_time_s:.1f} s × "
@@ -882,6 +963,7 @@ class TrackTool(QtCore.QObject):
     def on_press(self, event):
         """Left button: remembered here; on release it is a click (mark a point / select a track)
         unless the mouse was dragged, which pans the view instead."""
+        self._last_input = time.monotonic()
         if not self._usable(event):
             return
         self.p.canvas.setFocus()
@@ -915,7 +997,7 @@ class TrackTool(QtCore.QObject):
             self._history_timer.start()
         elif self.marking():
             self.drawing = (self.drawing or []) + [list(p["data"])]
-            self.draw_overlay()
+            self.draw_marks()
         else:
             self.select(self.pick(event, p["x"], p["y"]))
 
@@ -923,8 +1005,8 @@ class TrackTool(QtCore.QObject):
         if self.kymo is None or not self.path:
             return
         self.done = bool(on)
+        self._done_changed.add(str(self.path))      # the file list shows it once it is saved
         self.changed()
-        self.done_changed.emit(str(self.path))
 
     def lines_toggled(self, on):
         QtCore.QSettings().setValue("show_track_lines", bool(on))
@@ -952,6 +1034,7 @@ class TrackTool(QtCore.QObject):
         return best
 
     def on_motion(self, event):
+        self._last_input = time.monotonic()
         if self._region_drag is not None and event.x is not None:
             t, x = self._data_xy(event)
             t0, x0 = self._region_drag
@@ -981,7 +1064,7 @@ class TrackTool(QtCore.QObject):
             return
         last = self.drawing[-1]
         self._rubber.set_data([last[0], event.xdata], [last[1], event.ydata])
-        self.p.canvas.draw_idle()
+        self.show_marks()
 
     # ================================================================== zoom / pan
     def _full_limits(self):
@@ -1000,6 +1083,7 @@ class TrackTool(QtCore.QObject):
         return (a + w, a) if flip else (a, a + w)
 
     def set_view(self, xlim=None, ylim=None):
+        self._last_input = time.monotonic()
         ax = self.kymo_ax()
         if ax is None or self.p._extent is None:
             return
@@ -1066,6 +1150,7 @@ class TrackTool(QtCore.QObject):
 
     def on_key(self, event):
         k = event.key
+        self._last_input = time.monotonic()
         if not self.enabled:
             return
         if k == "escape" and self.region_btn.isChecked():
@@ -1081,7 +1166,7 @@ class TrackTool(QtCore.QObject):
                 self.finish()
             elif k == "backspace" and self.drawing:
                 self.drawing.pop()
-                self.draw_overlay()
+                self.draw_marks()
             elif k == "escape":
                 if self.drawing:
                     self.drawing = None
@@ -1117,7 +1202,7 @@ class TrackTool(QtCore.QObject):
             except (ValueError, AttributeError, NotImplementedError):
                 pass
         self._artists = []
-        self._rubber = None
+        self.make_marks(ax or self.kymo_ax())
         ax = ax or self.kymo_ax()
         if ax is None or self.kymo is None:
             return
@@ -1131,13 +1216,11 @@ class TrackTool(QtCore.QObject):
         A = self._artists
         for t in (self.tracks if self.show_lines.isChecked() else []):
             r = t.result
-            if r is None:
-                continue
             col = self.color(t)
-            # while the green part is being marked, only the ends of the red part are shown (number,
-            # ◂), so its line does not cover the green signal
-            ends_only = t is self.pair_first
-            sel = t is self.selected and not ends_only
+            if r is None:                    # not measured yet: the clicked path
+                A += ax.plot(*zip(*sorted(t.clicks)), "--", color=col, lw=1.2, path_effects=OUTLINE)
+                continue
+            sel = t is self.selected
             q = self.partner(t)
             green = q is not None and t.params.channel == tr.PAIR[1]
             lw = 1.6 if sel or (q is not None and q is self.selected) else 1.1
@@ -1156,14 +1239,11 @@ class TrackTool(QtCore.QObject):
                                                  alpha=0.6, lw=0, hatch="///"))
                 cx, cy = zip(*t.clicks)
                 A += ax.plot(cx, cy, "x", color=col, ms=7, mew=2, path_effects=OUTLINE)
-            if ends_only:
-                A += ax.plot(r.t[-1], self.end_y(r, -1), "<", color=col, mec="black", ms=7)
-            else:
-                A += ax.plot(r.t, y, color=col, lw=lw, ls=(0, (4, 2.5)) if green else "-",
-                             solid_capstyle="round", dash_capstyle="butt",
-                             path_effects=[pe.Stroke(linewidth=lw + 2.2, foreground="black", alpha=0.85),
-                                           pe.Normal()])
-            if green and q.result is not None:      # connect the starts of the two parts
+            A += ax.plot(r.t, y, color=col, lw=lw, ls=(0, (4, 2.5)) if green else "-",
+                         solid_capstyle="round", dash_capstyle="butt",
+                         path_effects=[pe.Stroke(linewidth=lw + 2.2, foreground="black", alpha=0.85),
+                                       pe.Normal()])
+            if green and q.result is not None and q.clicks[0] != t.clicks[0]:      # connect the starts of the two parts
                 A += ax.plot([q.result.t[0], r.t[0]], [self.end_y(q.result, 0), self.end_y(r, 0)], ":",
                              color=col, lw=1.2, path_effects=OUTLINE)
             # number at the start; for a green part at the end, so 3R and 3G never cover each other
@@ -1183,16 +1263,54 @@ class TrackTool(QtCore.QObject):
                                             ec="white", path_effects=OUTLINE, clip_on=True)))
             A.append(ax.text(ta, xa, " background", color="white", fontsize=7, va="top", ha="left",
                              clip_on=True, path_effects=OUTLINE))
-        if self.drawing:
-            dx, dy = zip(*sorted(self.drawing, key=lambda c: c[0]))
-            A += ax.plot(dx, dy, "o-", color="white", mfc="#1d5fb0", mec="white", ms=6, lw=1.4,
-                         path_effects=OUTLINE)
-            self._rubber, = ax.plot([], [], "--", color="white", lw=1.2, path_effects=OUTLINE)
-            A.append(self._rubber)
         ax.set_xlim(xlim)
         ax.set_ylim(ylim)
         if draw:
             self.p.canvas.draw_idle()
+
+    # The clicked points and the rubber band are drawn on top of a saved picture of the figure
+    # ("blitting"), so moving the mouse while marking does not redraw the kymograph.
+    def make_marks(self, ax):
+        for m in self._marks:
+            try:
+                m.remove()
+            except (ValueError, AttributeError, NotImplementedError):
+                pass
+        self._marks, self._rubber = [], None
+        if ax is None or not self.drawing or not self.enabled:
+            return
+        lim = ax.get_xlim(), ax.get_ylim()
+        dx, dy = zip(*sorted(self.drawing, key=lambda c: c[0]))
+        self._marks = ax.plot(dx, dy, "o-", color="white", mfc="#1d5fb0", mec="white", ms=6, lw=1.4,
+                              path_effects=OUTLINE, animated=True)
+        self._rubber, = ax.plot([], [], "--", color="white", lw=1.2, path_effects=OUTLINE, animated=True)
+        self._marks.append(self._rubber)
+        ax.set_xlim(lim[0])
+        ax.set_ylim(lim[1])
+
+    def draw_marks(self):
+        """The clicked points changed."""
+        self.make_marks(self.kymo_ax())
+        self.show_marks()
+
+    def show_marks(self, restore=True):
+        if self._marks_bg is None:
+            self.p.canvas.draw_idle()        # on_draw comes back here
+            return
+        if restore:
+            self.p.canvas.restore_region(self._marks_bg)
+        for m in self._marks:
+            m.axes.draw_artist(m)
+        if restore:
+            self.p.canvas.blit(self.p.fig.bbox)
+
+    def on_draw(self, event):
+        """The figure was drawn: keep the picture while marking and put the marks on it."""
+        if not self.marking():
+            self._marks_bg = None
+            return
+        self._marks_bg = self.p.canvas.copy_from_bbox(self.p.fig.bbox)
+        self.show_marks(restore=False)
 
     @staticmethod
     def end_y(r, e):
@@ -1200,12 +1318,25 @@ class TrackTool(QtCore.QObject):
         y = r.position_um[np.isfinite(r.position_um)]
         return y[e] if len(y) else (r.guide[e] + 0.5) * r.pixel_um
 
+    def plot_later(self):
+        """Redraw the plots below the kymograph after a short pause (they are slow to draw)."""
+        self._plot_timer.start(150)
+
+    def plot_when_idle(self):
+        """Draw the plots, but not while a track is being clicked or the mouse is in use."""
+        wait = (1.5 if self.marking() else 0.3) - (time.monotonic() - self._last_input)
+        if self.drawing or self._pan is not None or wait > 0:
+            self._plot_timer.start(int(max(wait, 0.3) * 1000))
+        elif self.enabled:
+            self.plot_analysis()
+
     def plot_analysis(self):
         fig = self.afig
         fig.clear()
         t = self.selected
         if t is None or t.result is None:
-            msg = ("Select a track to see its position, intensity, profile and MSD." if self.tracks
+            msg = ("Measuring…" if t is not None and getattr(t, "busy", False) else
+                   "Select a track to see its position, intensity, profile and MSD." if self.tracks
                    else "No tracks yet: press “✎ Mark new track” (or T on the plot) and click along an event.")
             fig.text(0.5, 0.5, msg, ha="center", va="center", color="#777")
             self.acanvas.draw_idle()
@@ -1238,6 +1369,7 @@ class TrackTool(QtCore.QObject):
         ax2.plot(r.t, r.n_px * r.bg_per_px, ":", color="#888", lw=1, label="background in range")
         if q is not None:
             smooth = len(o.t) >= 11
+            ax2.plot(o.t, o.intensity, color=ocol, lw=0.6, alpha=0.35)
             ax2.plot(o.t, uniform_filter1d(o.intensity, 11, mode="nearest") if smooth else o.intensity,
                      color=ocol, lw=1.2, ls="--", label=self.name(q) + (", mean of ±5 lines" if smooth else ""))
         ax2.axhline(0, color="#ccc", lw=0.6)
@@ -1288,29 +1420,22 @@ class TrackTool(QtCore.QObject):
         self.acanvas.draw_idle()
 
     # ================================================================== export
-    def schedule_csv(self, json_path):
-        self._csv_pending = (json_path, self.path, self.kymo.name, list(self.tracks), self.bg_region, self.done)
-        self._csv_timer.start()
-        self._kymo_timer.start()
-
     def display_changed(self):
         """The kymograph's display settings changed (connected by the panel)."""
         if self.tracks:
             self._kymo_timer.start()
 
-    def flush(self):
-        """Write pending CSVs now (before switching kymograph and when quitting)."""
-        self.write_csv()
+    def flush(self, wait=True):
+        """Hand everything that is not saved yet to the writer (before switching kymograph); with wait,
+        return when it is on disk (when quitting and before files are moved)."""
+        self.schedule_csv(now=True)
         if self._kymo_timer.isActive():
             self.sync_kymo_csv()
-        if self._kymo_thread is not None:
-            self._kymo_thread.join()
+        if wait:
+            self.writer.wait()
 
     def _json_path(self):
-        for j in (tr.sidecar_path(self.path), tr.fallback_path(self.path)):
-            if j.is_file():
-                return j
-        return None
+        return tr._find(self.path)
 
     def saved_display(self):
         """Display settings saved with this kymograph's CSV (None if there is none)."""
@@ -1326,60 +1451,44 @@ class TrackTool(QtCore.QObject):
             return None
 
     def sync_kymo_csv(self):
+        """Write (or remove) the kymograph CSV in the background if it is out of date."""
         self._kymo_timer.stop()
         if self.kymo is None or not self.path or not self.p.ctrl.processed:
             return
-        j = self._json_path()
-        if j is None:                    # no tracks left in this .h5: remove its kymograph CSVs
-            for d in (tr.sidecar_path(self.path), tr.fallback_path(self.path)):
-                for f in d.parent.glob(d.name.replace(".tracks.json", ".kymo*.csv")):
-                    f.unlink()
-            return
-        path = tr.kymo_csv_path(j, self.kymo.name, self._n_kymos)
-        if not self.tracks:
-            if path.is_file():
-                path.unlink()
-            self._kymo_saved.pop(str(path), None)
-            return
-        header = tr.kymo_header(Path(self.path).name, self.kymo, self.p.ctrl.settings())
-        if str(path) not in self._kymo_saved:
-            self._kymo_saved[str(path)] = tr.read_kymo_header(path)
-        if self._kymo_saved[str(path)] == header:
-            return
-        if self._kymo_thread is not None:
-            self._kymo_thread.join()
-        self._kymo_saved[str(path)] = header
-        kymo = self.kymo
+        h5, kymo, n_kymos, saved, has_tracks = self.path, self.kymo, self._n_kymos, self._kymo_saved, bool(self.tracks)
+        header = tr.kymo_header(Path(h5).name, kymo, self.p.ctrl.settings())
 
         def work():
-            try:
-                tr.write_kymo_csv(path, header, kymo)
-                self.kymo_written.emit(f"Kymograph + display settings saved: {path.name}")
-            except Exception as e:
-                self._kymo_saved.pop(str(path), None)
-                print(f"Could not write {path}: {e}", file=sys.stderr)
-                self.kymo_written.emit(f"Could not write the kymograph CSV: {e}")
-
-        self._kymo_thread = threading.Thread(target=work, daemon=True)
-        self._kymo_thread.start()
-
-    def write_csv(self):
-        self._csv_timer.stop()
-        job, self._csv_pending = self._csv_pending, None
-        if job is None:
-            return
-        try:
-            tr.save_csv(*job)
-        except OSError as e:
-            self.status.setText(self.status.text() + f"\nCould not write the CSV: {e}")
+            j = tr._find(h5)
+            if j is None:                    # no tracks left in this .h5: remove its kymograph CSVs
+                if has_tracks:
+                    raise OSError("the tracks are not saved yet")
+                for d in (tr.sidecar_path(h5), tr.fallback_path(h5)):
+                    for f in d.parent.glob(d.name.replace(".tracks.json", ".kymo*.csv")):
+                        f.unlink()
+                saved.clear()
+                return None
+            path = tr.kymo_csv_path(j, kymo.name, n_kymos)
+            if not has_tracks:
+                path.unlink(missing_ok=True)
+                saved.pop(str(path), None)
+                return None
+            if str(path) not in saved:
+                saved[str(path)] = tr.read_kymo_header(path)
+            if saved[str(path)] == header:
+                return None
+            tr.write_kymo_csv(path, header, kymo)
+            saved[str(path)] = header
+            return path.name
+        self.writer.submit(("kymo", str(h5), kymo.name), work, prio=2, retry=5)
 
     def reveal_csv(self):
-        self.write_csv()
         if not self.path:
             return
+        self.flush()
         for j in (tr.sidecar_path(self.path), tr.fallback_path(self.path)):
             c = tr.csv_path(j)
             if c.is_file():
                 QtCore.QProcess.startDetached("open", ["-R", str(c)])
                 return
-        self.status.setText("No CSV yet: it is written when this file has tracks.")
+        self.show_status("No CSV yet: it is written when this file has tracks.")

@@ -19,11 +19,12 @@ Next to it, <name>.tracks.csv holds the raw tracking per line (centre, Gaussian 
 the settings, for analysis elsewhere (see notebooks/track_analysis_example.ipynb).
 
 A two-colour event (one molecule with a red and a green fluorophore) is two tracks, one per
-channel, with the same event number.
+channel, with the same event number and normally the same clicks, so the same time window.
 """
 
 import json
 import os
+import shutil
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -35,7 +36,7 @@ REFINE = ["Gaussian fit", "Centroid", "None (use clicks)"]
 RANGE = ["Fixed width", "± k·σ of profile", "Threshold"]
 BACKGROUND = ["Local bands", "Marked region", "None"]
 LABELS = ["single", "condensate", "other"]
-PAIR = ("Red", "Green")           # channels of a two-colour event, in marking order
+PAIR = ("Red", "Green")           # channels of a two-colour event
 
 FALLBACK_DIR = Path.home() / "C-Trap notes"
 FORMAT = "ctrap_viewer tracks 1"
@@ -64,7 +65,7 @@ class TrackParams:
         return cls(**{k: v for k, v in d.items() if k in names})
 
 
-@dataclass
+@dataclass(eq=False)              # two tracks are the same only if they are the same object
 class Track:
     clicks: list                  # [[t_s, x_um], ...], sorted by time
     params: TrackParams
@@ -112,6 +113,7 @@ class TrackResult:
     warnings: list
     bg_sem: float = 0.0      # standard error of bg_per_px (Marked region), photons/px/line
     fit: np.ndarray = None   # (n, 3): Gaussian amplitude a, σ s (px), baseline b per line; NaN if none
+    csv_cache: tuple = field(default=None, repr=False)   # see _csv_text
 
     @property
     def n_px(self):
@@ -151,17 +153,6 @@ def partner(track, tracks):
     return next((t for t in tracks if t is not track and t.event == track.event and t.event > 0), None)
 
 
-def pair_times(red, green):
-    """Compare the two parts of an event (TrackResults); all in s, every line counts one line time.
-
-    start_diff / end_diff: green − red (positive = green starts / ends later)."""
-    dt = red.line_s
-    r0, r1 = int(red.lines[0]), int(red.lines[-1]) + 1
-    g0, g1 = int(green.lines[0]), int(green.lines[-1]) + 1
-    return dict(red=(r1 - r0) * dt, green=(g1 - g0) * dt, start_diff=(g0 - r0) * dt, end_diff=(g1 - r1) * dt,
-                overlap=max(min(r1, g1) - max(r0, g0), 0) * dt, total=(max(r1, g1) - min(r0, g0)) * dt)
-
-
 # --------------------------------------------------------------------------- geometry
 def kymo_time_origin(kymo):
     """Time (s, from the kymograph start) of the left edge of line 0, as in the plot."""
@@ -183,10 +174,11 @@ def px_to_um(kymo, px):
     return (np.asarray(px, float) + 0.5) * kymo.pixel_size_um
 
 
-def channel_image(kymo, channel):
+def channel_image(kymo, channel, l0=0, l1=None):
+    """C[p, t] of a channel (or of all channels added) for the lines l0 … l1 − 1."""
     if channel == "Sum" or channel not in kymo.images:
-        return sum(im.astype(np.float64) for im in kymo.images.values())
-    return kymo.images[channel].astype(np.float64)
+        return sum(im[:, l0:l1].astype(np.float64) for im in kymo.images.values())
+    return kymo.images[channel][:, l0:l1].astype(np.float64)
 
 
 def default_channel(kymo):
@@ -285,11 +277,11 @@ def _gauss_fit_batch(Y, X, mu0, s_max, iters=40):
 
 
 # --------------------------------------------------------------------------- analysis
-def region_background(C, region):
+def region_background(kymo, channel, region):
     """Mean photons per pixel per line in a marked region (l0, l1, p0, p1; inclusive) and its
     standard error (standard deviation of the pixel values / √number of pixel values)."""
     l0, l1, p0, p1 = (int(v) for v in region)
-    vals = C[p0:p1 + 1, l0:l1 + 1]
+    vals = channel_image(kymo, channel, l0, l1 + 1)[p0:p1 + 1]
     n = vals.size
     if n == 0:
         return np.nan, np.nan
@@ -302,8 +294,7 @@ def analyse(kymo, track, bg_region=None):
     bg_region: (first line, last line, first pixel, last pixel) of the kymograph's marked
     background region, used when the track's background mode is "Marked region"."""
     p = track.params
-    C = channel_image(kymo, p.channel)              # (pixels, lines)
-    P, L = C.shape
+    P, L = kymo.num_pixels, kymo.num_lines
     warnings = []
     bg_sem = 0.0
 
@@ -320,10 +311,12 @@ def analyse(kymo, track, bg_region=None):
     # lines summed for refinement and threshold: ± refine_lines around each line
     k = max(int(p.refine_lines), 0)
     a, b = max(i0 - k, 0), min(i1 + k, L - 1)
-    block = C[:, a:b + 1]
+    C = channel_image(kymo, p.channel, a, b + 1)    # (pixels, lines a … b)
+    cols = lines - a                                # the track's lines as columns of C
+    block = C
     if k:
         block = uniform_filter1d(block, 2 * k + 1, axis=1, mode="nearest") * (2 * k + 1)
-    S = block[:, lines - a]                         # (pixels, n) summed profiles
+    S = block[:, cols]                              # (pixels, n) summed profiles
 
     # 1. refine the centre
     r = max(int(p.refine_px), 1)
@@ -356,7 +349,7 @@ def analyse(kymo, track, bg_region=None):
     d = np.arange(-D, D + 1)
     idx = ic[None, :] + d[:, None]
     valid = (idx >= 0) & (idx < P)
-    vals = np.where(valid, C[np.clip(idx, 0, P - 1), lines[None, :]], np.nan)
+    vals = np.where(valid, C[np.clip(idx, 0, P - 1), cols[None, :]], np.nan)
     profile = np.nanmean(vals, axis=1)
     sigma_px = np.nan
     ok = np.isfinite(profile)
@@ -399,18 +392,18 @@ def analyse(kymo, track, bg_region=None):
     hi = np.clip(hi, 0, P - 1)
 
     # 3. background and intensity
-    cs = np.vstack([np.zeros((1, L)), np.cumsum(C, axis=0)])  # cs[q, t] = Σ_{p<q} C[p, t]
+    cs = np.vstack([np.zeros((1, C.shape[1])), np.cumsum(C, axis=0)])  # cs[q, t] = Σ_{p<q} C[p, t]
 
     def band_sum(x0, x1, cols):
         x0 = np.clip(x0, 0, P)
         x1 = np.clip(x1, 0, P)
         return cs[x1, cols] - cs[x0, cols], x1 - x0
 
-    raw_sum, _ = band_sum(lo, hi + 1, lines)
+    raw_sum, _ = band_sum(lo, hi + 1, cols)
     if p.bg_mode == "Local bands":
         g, w = max(int(p.bg_gap_px), 0), max(int(p.bg_width_px), 1)
-        s1, n1 = band_sum(lo - g - w, lo - g, lines)
-        s2, n2 = band_sum(hi + 1 + g, hi + 1 + g + w, lines)
+        s1, n1 = band_sum(lo - g - w, lo - g, cols)
+        s2, n2 = band_sum(hi + 1 + g, hi + 1 + g + w, cols)
         npx_bg = (n1 + n2).astype(float)
         bg_sum = s1 + s2
         if (npx_bg == 0).any():
@@ -426,7 +419,7 @@ def analyse(kymo, track, bg_region=None):
             bg = np.zeros(n)
             warnings.append("no background region marked on this kymograph: background = 0")
         else:
-            b, bg_sem = region_background(C, bg_region)
+            b, bg_sem = region_background(kymo, p.channel, bg_region)
             bg = np.full(n, b if np.isfinite(b) else 0.0)
             l0, l1, p0, p1 = bg_region
             inside = (lines >= l0) & (lines <= l1) & (hi >= p0) & (lo <= p1)
@@ -438,7 +431,8 @@ def analyse(kymo, track, bg_region=None):
 
     # 4. MSD of the refined positions (µm), lags in lines
     x = (centre + 0.5) * kymo.pixel_size_um
-    max_lag = max(n // 2, 1)
+    # only the lags that are fitted or shown (3 × the fitted ones)
+    max_lag = max(min(n // 2, 3 * max(int(p.msd_fit_lags), 4)), 1)
     lags = np.arange(1, max_lag + 1) if n > 1 else np.array([], int)
     msd = np.full(len(lags), np.nan)
     msd_n = np.zeros(len(lags), int)
@@ -615,8 +609,24 @@ def csv_path(json_path):
     return Path(json_path).with_suffix(".csv")          # <name>.tracks.json -> <name>.tracks.csv
 
 
-def save_csv(json_path, h5_path, kymo_name, tracks, bg_region=None, done=False):
-    """Write <name>.tracks.csv next to the saved .tracks.json; rows of other kymographs are kept.
+def _csv_text(file_name, kymo_name, track, bg_region, done):
+    """The CSV rows of one track as text; kept with its result, so only changed tracks are formatted."""
+    import csv
+    import io
+    r = track.result
+    if r is None:
+        return ""
+    key = (file_name, kymo_name, track.id, track.event, track.label, str(track.params), str(bg_region), bool(done))
+    if r.csv_cache is None or r.csv_cache[0] != key:
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="\n").writerows(csv_rows(file_name, kymo_name, [track], bg_region, done))
+        r.csv_cache = (key, buf.getvalue())
+    return r.csv_cache[1]
+
+
+def save_csv(json_path, h5_path, kymo_name, tracks, bg_region=None, done=False, others=True):
+    """Write <name>.tracks.csv next to the saved .tracks.json; rows of other kymographs are kept
+    (others=False: the .h5 has only this kymograph, so there are none and the old file is not read).
 
     json_path None (the last track of the file was removed): the CSV is removed. Returns the path."""
     import csv
@@ -628,17 +638,17 @@ def save_csv(json_path, h5_path, kymo_name, tracks, bg_region=None, done=False):
         return None
     path = csv_path(json_path)
     rows = []
-    if path.is_file():
+    if others and path.is_file():
         with open(path, newline="", encoding="utf-8") as f:
             old = list(csv.reader(f))
         if old:                  # keep other kymographs' rows (columns matched by name)
             idx = {c: i for i, c in enumerate(old[0])}
             rows = [[r[idx[c]] if c in idx and idx[c] < len(r) else "" for c in CSV_HEAD]
                     for r in old[1:] if len(r) > 1 and r[idx.get("kymograph", 1)] != kymo_name]
-    rows += csv_rows(Path(h5_path).name, kymo_name, tracks, bg_region, done)
     buf = io.StringIO()
     csv.writer(buf, lineterminator="\n").writerows([CSV_HEAD] + rows)
-    _write(path, buf.getvalue())
+    _write(path, buf.getvalue() + "".join(_csv_text(Path(h5_path).name, kymo_name, t, bg_region, done)
+                                          for t in tracks))
     return path
 
 
@@ -700,19 +710,49 @@ def display_from_header(header):
     return d
 
 
+def _int_rows(data):
+    """The rows of an integer array ≥ 0 as CSV bytes (same as np.savetxt with "%d", but much faster and
+    without keeping other threads waiting)."""
+    v = data.reshape(-1)
+    D = len(str(int(v.max()))) if v.size else 1
+    out = np.empty((v.size, D + 1), np.uint8)
+    keep = np.ones((v.size, D + 1), bool)
+    for k in range(D):                        # digit k from the left; leading zeros are left out
+        q = v // 10 ** (D - 1 - k)
+        out[:, k] = 48 + q % 10
+        if k < D - 1:
+            keep[:, k] = q > 0
+    out[:, D] = ord(",")
+    out[data.shape[1] - 1::data.shape[1], D] = ord("\n")
+    return out[keep].tobytes()
+
+
 def write_kymo_csv(path, header, kymo):
-    """Header lines '# key = value', then one row per line: line, <channel>_<pixel>… (photon counts)."""
+    """Header lines '# key = value', then one row per line: line, <channel>_<pixel>… (photon counts).
+
+    If the file is already there for this kymograph, its counts are copied and only the header is new."""
     path = Path(path)
     chans = list(kymo.images)
-    P = kymo.num_pixels
-    cols = ["line"] + [f"{c}_{p}" for c in chans for p in range(P)]
-    data = np.column_stack([np.arange(kymo.num_lines)] + [kymo.images[c].T for c in chans]).astype(np.int64)
     tmp = path.with_name(path.name + ".tmp")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(tmp, "w", encoding="utf-8", newline="") as f:
-        for k, v in header:
-            f.write(f"# {k} = {v}\n")
-        f.write(",".join(cols) + "\n")
-        np.savetxt(f, data, fmt="%d", delimiter=",")
+    top = "".join(f"# {k} = {v}\n" for k, v in header).encode()
+    data_keys = ("format", "file", "kymograph", "pixels", "lines", "channels")
+    old, new = dict(read_kymo_header(path) or []), dict(header)
+    with open(tmp, "wb") as f:
+        f.write(top)
+        if old and all(old.get(k) == new[k] for k in data_keys):
+            with open(path, "rb") as g:
+                pos = 0
+                while g.readline().startswith(b"#"):
+                    pos = g.tell()
+                g.seek(pos)
+                shutil.copyfileobj(g, f, 1 << 20)
+        else:
+            f.write((",".join(["line"] + [f"{c}_{p}" for c in chans for p in range(kymo.num_pixels)])
+                     + "\n").encode())
+            for a in range(0, kymo.num_lines, 200):
+                b = min(a + 200, kymo.num_lines)
+                f.write(_int_rows(np.column_stack([np.arange(a, b)] + [kymo.images[c][:, a:b].T for c in chans])
+                                  .astype(np.int64)))
     os.replace(tmp, path)
     return path

@@ -523,7 +523,11 @@ selected).</p>
 ✔ in the file drop-down and the kymograph ✔ in the measurement list (✎ = the file has notes).
 It is saved in the .tracks.json and as kymo_done (1/0) in the .tracks.csv, so the notebook can
 analyse only finished kymographs. It changes nothing else.</p>
-<p><b>Saving</b>: tracks are saved automatically after every change, next to the data as
+<p><b>Speed</b>: measuring and saving happen in the background, so you can go on clicking. A new track is
+shown as its clicked path (dashed, “…” in the list) until it is measured. The plots below the kymograph
+wait until you pause.</p>
+<p><b>Saving</b>: tracks are saved automatically after every change (the .tracks.json right away, the .csv
+files a few seconds later, and always before the program closes), next to the data as
 <span class='f'>&lt;file name&gt;.tracks.json</span> (one file per .h5, tracks grouped per
 kymograph). Only your clicks and the settings are stored; the results are recomputed when the
 file is opened. Next to it, <span class='f'>&lt;file name&gt;.tracks.csv</span> holds the raw
@@ -534,38 +538,31 @@ so the real event may be longer than measured (censored).</p>
 """)
 
 HELP["track_pair"] = ("Red + green events", f"""{_STYLE}
-<p>For one molecule with two fluorophores whose red and green signals look different (one
-starts later, bleaches or blinks). The event is stored as <b>two tracks with the same event
-number</b>, one measured on the Red and one on the Green photon counts. Each part has its own path,
-range and background and is computed exactly like any other track.</p>
-<p><b>Marking</b> (button or <b>E</b> on the plot):</p>
-<ol>
- <li>Click along the <b>red</b> part and press Enter (or double-click / right-click).</li>
- <li>Click along the <b>green</b> part and press Enter. The tool is then ready for the red part of
-     the next event.</li>
-</ol>
-<p><b>Esc</b> removes the points you have clicked; Esc without points stops marking. If the red part was
-already finished, it stays as a single track.</p>
-<p>While you mark a part (also with <i>Redraw path</i>), the kymograph shows <b>only that channel</b>,
-with its current contrast, so the other colour does not influence where you click. While you mark green, only the start (its number)
-and the end (◂) of the red part are drawn. Your own display
-comes back afterwards; the temporary view is never saved as display settings.</p>
-<p><b>Link red + green…</b> joins the selected track with an existing track of the other colour (one
-channel must be Red, the other Green). <b>Unlink</b> makes them two events again. Deleting one part
-keeps the other as a single track.</p>
-<p><b>On the plot</b> both parts have the same colour and number: <b>3R</b> (solid line, number at its
-start) and <b>3G</b> (dashed line, number at its end). A dotted line connects their starts. The plots
-below show the other part dashed, in its own colour; the MSD is of the selected part only.</p>
-<p><b>Comparison</b> under the list, from the first and last line of each part (Δt = line time):</p>
-<p class='f'>duration = (last − first + 1) · Δt<br>
-start difference = (first<sub>green</sub> − first<sub>red</sub>) · Δt<br>
-end difference = (last<sub>green</sub> − last<sub>red</sub>) · Δt<br>
-both visible = number of lines in both parts · Δt<br>
-first start to last end = (max(last) − min(first) + 1) · Δt</p>
-<p>If one fluorophore bleaches while the protein stays bound, <i>first start to last end</i> is the
-better estimate of the dwell time. It also includes a gap, if the parts do not overlap.</p>
-<p><b>Settings</b>: the two parts share their type; all other settings belong to each part. Their
-channel is fixed while they are linked, also with “Apply these settings to all tracks”.</p>
+<p>For one molecule with a red and a green fluorophore, to compare the two intensities over time.
+You mark the event <b>once</b>; red and green are then measured <b>separately</b> along the same path and
+over exactly the same lines (the same time window).</p>
+<p><b>Marking</b>: press the button (or <b>E</b> on the plot), click along the event from where the
+first colour appears to where the last one disappears, and press Enter. If your display does not show
+both red and green, it does so while you mark; your own display comes back afterwards and is what
+gets saved.</p>
+<p><b>Measuring</b>: the event is stored as two tracks with the same clicks and the same event number,
+<b>3R</b> (channel Red) and <b>3G</b> (channel Green). Each is computed like any other track from the
+photon counts of its own channel: centre, spatial range, background and intensity. So line t of 3R and
+line t of 3G are the same moment, and I<sub>red</sub>[t] and I<sub>green</sub>[t] can be compared directly.</p>
+<p><b>When one colour is dark</b> (bleached, or not there yet), its refinement follows noise near your path,
+so its position and MSD mean nothing there. The intensity is hardly affected with the standard range
+(± 3σ): in a simulated track it came out 0.02 photons/line too high in the dark part, against 5.5
+photons/line in the bright part. With a much narrower range the noise peaks count more. To measure both
+colours in exactly the same pixels, set Refinement to <i>None (use clicks)</i> and the range to
+<i>Fixed width</i>.</p>
+<p><b>Settings</b> apply to both colours (type, refinement, range, background …), so they are measured the
+same way; only the channel differs. <b>Redraw path</b> gives both the new path, and <b>Delete</b> removes both.</p>
+<p><b>Measure red + green</b> does the same for a track you already have: the other colour is added
+with the same clicks (a track measured on Sum or Blue becomes the red part). <b>Keep only red / green</b>
+removes the other colour again.</p>
+<p><b>On the plot</b> both parts have the same colour and number: 3R solid with its number at the start,
+3G dashed with its number at the end. The plots below show position, intensity and profile of both
+colours; the MSD is of the selected one.</p>
 """)
 
 HELP["track_label"] = ("Track type", f"""{_STYLE}
@@ -575,7 +572,7 @@ calculation.</p>
 <p>The settings in this box belong to the <b>selected</b> track: changing them recomputes that
 track. With no track selected (Esc on the plot, or click on empty space) they are the settings
 for the next track you mark. A new track always gets the settings shown here
-(except the channel, while a part of a red + green event is selected or being marked).</p>
+(a red + green event always uses the channels Red and Green).</p>
 """)
 
 HELP["track_channel"] = ("Track channel", f"""{_STYLE}
@@ -740,7 +737,7 @@ differ from the saved ones, about 2 s after the last change. A kymograph with tr
 <b>opens with these saved settings</b>, so it looks as you left it. (A file with several
 kymographs gets one <span class='f'>&lt;file&gt;.kymo.&lt;kymograph&gt;.csv</span> each.)
 About 1 MB per 500 lines × 300 pixels × 3 channels.</p>
-<p><b>&lt;file&gt;.tracks.csv</b>, updated about a second after every change, holds the
+<p><b>&lt;file&gt;.tracks.csv</b>, updated in the background about two seconds after the last change, holds the
 <b>raw tracking only</b>: where the event is and which pixels belong to it on every line, plus
 the settings. Nothing derived (no intensity, background, MSD or D).</p>
 <p>One row per track and kymograph line. Pixel p covers [p, p+1) pixel sizes from the top of the
